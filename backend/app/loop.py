@@ -15,10 +15,18 @@ SYSTEM_PROMPT = (
 )
 
 
-async def run_turn(log: SessionLog) -> AsyncIterator[str]:
+async def run_turn(
+    log: SessionLog,
+    skill_instructions: str = "",
+) -> AsyncIterator[str]:
+    """在本轮带上选中的技能指令，并流式运行模型和工具。"""
+    system_prompt = SYSTEM_PROMPT
+    if skill_instructions:
+        system_prompt += "\n\n当前技能指令：\n" + skill_instructions
+
     while True:
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             *to_llm_messages(log.events),
         ]
         finish: str | None = None

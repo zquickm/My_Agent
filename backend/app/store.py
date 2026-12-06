@@ -14,6 +14,14 @@ from app.events import Event
 DB_PATH = Path(__file__).resolve().parent.parent / "my_agent.db"
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS plugin_manifest (
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL,
+    version TEXT NOT NULL,
+    PRIMARY KEY (kind, name)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -79,3 +87,13 @@ async def list_sessions() -> list[dict]:
             out.append({"session_id": r["session_id"], "title": title,
                         "n_events": r["n"], "updated": r["updated"]})
     return out
+
+async def save_plugin_manifest(rows: list[tuple[str, str, str, str]]) -> None:
+    """在一个事务内保存当前成功加载的工具和技能清单。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM plugin_manifest")
+        await db.executemany(
+            "INSERT INTO plugin_manifest (kind, name, path, version) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        await db.commit()
