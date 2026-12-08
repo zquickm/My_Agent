@@ -6,6 +6,7 @@ export interface ChatNode {
   seq: number
   role: 'user' | 'assistant'
   text: string
+  skill?: string
   done: boolean
 }
 
@@ -29,9 +30,21 @@ export const useChatStore = defineStore('chat', () => {
 
   function fold(ev: ChatEvent) {
     switch (ev.type) {
-      case 'user_message':
-        nodes.value.push({ seq: ev.seq, role: 'user', text: String(ev.payload.content ?? ''), done: true })
+      case 'user_message': {
+        const { content, skill, skill_command } = ev.payload
+        const rawText = String(content ?? '')
+        const text = typeof skill_command === 'string'
+          ? rawText.slice(skill_command.length).trimStart()
+          : rawText
+        nodes.value.push({
+          seq: ev.seq,
+          role: 'user',
+          text,
+          skill: typeof skill === 'string' ? skill : undefined,
+          done: true,
+        })
         break
+      }
       case 'agent_start':
         nodes.value.push({ seq: ev.seq, role: 'assistant', text: '', done: false })
         openSeq = ev.seq
@@ -82,12 +95,12 @@ export const useChatStore = defineStore('chat', () => {
     sessions.value = await fetchSessions().catch(() => sessions.value)
   }
 
-  async function send(content: string) {
+  async function send(content: string, skill?: string) {
     if (busy.value || !content.trim()) return
     busy.value = true
     error.value = ''
     try {
-      await streamChat(sessionId.value, content, fold)
+      await streamChat(sessionId.value, content, fold, skill)
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e)
     } finally {

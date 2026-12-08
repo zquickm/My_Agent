@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-
+import re
 import anyio
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
@@ -124,17 +124,31 @@ async def chat(req: ChatRequest, request: Request):
             """保存一个会话事件并编码成 SSE 消息。"""
             return sse(await log.append(type_, **payload))
 
-        yield await emit("user_message", content=req.content)
+        skill_name = req.skill
+        skill_command = None
+        if skill_name is None:
+            # 手打命令的前缀随事件保存，供前端替换成技能标签。
+            match = re.match(r"^\s*/([A-Za-z0-9_-]{1,64})(?=\s|$)", req.content)
+            if match:
+                skill_name = match.group(1)
+                skill_command = match.group(0)
+
+        skill = plugins.get("skill", skill_name) if skill_name is not None else None
+        message = {"content": req.content}
+        if skill is not None:
+            message["skill"] = skill.name
+            if skill_command is not None:
+                message["skill_command"] = skill_command
+
+        yield await emit("user_message", **message)
         yield await emit("agent_start")
 
         try:
             instructions = ""
-            if req.skill is not None:
-                skill = plugins.get("skill", req.skill)
-                if skill is None:
-                    raise ValueError(f"未知技能：{req.skill}")
-                assert isinstance(skill.payload, str)
-                instructions = skill.payload
+            if skill_name is not None and skill is None:
+                raise ValueError(f"未知技能：{skill_name}")
+            if skill is not None:
+                instructions = await plugins.read_skill_body(skill)
 
             async with aclosing(run_turn(log, instructions)) as frames:
                 async for frame in frames:

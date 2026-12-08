@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS plugin_manifest (
     PRIMARY KEY (kind, name)
 );
 
+CREATE TABLE IF NOT EXISTS skill_bodies (
+    path TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -88,12 +94,38 @@ async def list_sessions() -> list[dict]:
                         "n_events": r["n"], "updated": r["updated"]})
     return out
 
-async def save_plugin_manifest(rows: list[tuple[str, str, str, str]]) -> None:
-    """在一个事务内保存当前成功加载的工具和技能清单。"""
+async def save_plugin_manifest(
+    rows: list[tuple[str, str, str, str]],
+    skill_updates: list[tuple[str, str, str]],
+) -> None:
+    """在同一事务中发布清单和新正文，并删除已撤销的正文。"""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM plugin_manifest")
         await db.executemany(
             "INSERT INTO plugin_manifest (kind, name, path, version) VALUES (?, ?, ?, ?)",
             rows,
         )
+        await db.executemany(
+            "INSERT INTO skill_bodies (path, version, body) VALUES (?, ?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET version = excluded.version, body = excluded.body",
+            skill_updates,
+        )
+        await db.execute(
+            "DELETE FROM skill_bodies WHERE NOT EXISTS ("
+            "SELECT 1 FROM plugin_manifest "
+            "WHERE kind = 'skill' AND plugin_manifest.path = skill_bodies.path)"
+        )
         await db.commit()
+
+
+async def load_skill_body(path: Path, version: str) -> str:
+    """按注册路径和版本读取已经发布的技能正文。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT body FROM skill_bodies WHERE path = ? AND version = ?",
+            (str(path), version),
+        ) as cur:
+            row = await cur.fetchone()
+    if row is None:
+        raise RuntimeError(f"已注册技能缺少正文：{path.name}（{version}）")
+    return row[0]

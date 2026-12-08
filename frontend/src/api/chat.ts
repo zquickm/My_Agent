@@ -17,11 +17,12 @@ export async function streamChat(
   sessionId: string,
   content: string,
   onEvent: (ev: ChatEvent) => void,
+  skill?: string,
 ): Promise<void> {
   const resp = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, content }),
+    body: JSON.stringify({ session_id: sessionId, content, skill }),
   })
   if (!resp.ok || !resp.body) throw new Error(`请求失败：${resp.status}`)
 
@@ -53,4 +54,17 @@ export async function fetchSessions(): Promise<SessionInfo[]> {
   const resp = await fetch('/api/sessions')
   if (!resp.ok) throw new Error(`加载会话列表失败：${resp.status}`)
   return resp.json()
+}
+
+export interface SkillInfo {
+  name: string
+  description: string
+  version: string
+}
+
+/** 获取当前生效的技能清单。 */
+export async function fetchSkills(signal: AbortSignal): Promise<SkillInfo[]> {
+  const response = await fetch('/api/skills', { signal })
+  if (!response.ok) throw new Error(`加载技能失败：${response.status}`)
+  return response.json()
 }

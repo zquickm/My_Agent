@@ -28,13 +28,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Entry:
-    """保存已生效的版本及其模块或技能文本快照。"""
+    """保存已生效的版本及其工具模块或技能路径。"""
 
     kind: str
     name: str
     description: str
     version: str
-    payload: ModuleType | str
+    payload: ModuleType | Path
 
 
 class Gate:
@@ -181,8 +181,8 @@ def _load_tool(path: Path, source: str, fields: tuple[str, str, str]) -> Entry:
     return Entry("tool", *fields, module)
 
 
-def _read_skill(source: str) -> Entry:
-    """解析 YAML 文件头，保存该版本的 Markdown 正文供按需读取。"""
+def _read_skill(source: str) -> tuple[tuple[str, str, str], str]:
+    """校验技能元信息和正文，供刷新时写入磁盘。"""
     lines = source.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         raise ValueError("SKILL.md 缺少 YAML 文件头")
@@ -203,7 +203,13 @@ def _read_skill(source: str) -> Entry:
         raise ValueError("技能正文不能为空")
 
     metadata = _metadata(fields.get("name"), fields.get("description"), fields.get("version"))
-    return Entry("skill", *metadata, body)
+    return metadata, body
+
+
+async def read_skill_body(entry: Entry) -> str:
+    """从磁盘读取本轮选中版本的正文。"""
+    assert isinstance(entry.payload, Path)
+    return await store.load_skill_body(entry.payload, entry.version)
 
 
 def _read_entry(
@@ -211,22 +217,24 @@ def _read_entry(
     previous: Entry | None,
     kind: str,
     occupied: set[tuple[str, str]],
-) -> Entry:
-    """版本相同时返回旧定义，版本变化时检查名称并加载新版。"""
+) -> tuple[Entry, str | None]:
+    """校验文件并返回注册条目，新技能正文只用于本批写盘。"""
     source = path.read_text(encoding="utf-8-sig")
+    body = None
     if kind == "tool":
         fields = _tool_metadata(source, path)
-        name, _, version = fields
     else:
-        skill = _read_skill(source)
-        name, version = skill.name, skill.version
+        fields, body = _read_skill(source)
+    name, _, version = fields
 
     if previous is not None and previous.version == version:
-        return previous
+        return previous, None
     if (kind, name) in occupied and (previous is None or previous.name != name):
         raise ValueError(f"{kind} 名称重复：{name}")
 
-    return _load_tool(path, source, fields) if kind == "tool" else skill
+    if kind == "tool":
+        return _load_tool(path, source, fields), None
+    return Entry("skill", *fields, path), body
 
 
 async def refresh_tools(changed: set[Path] | None = None) -> None:
@@ -242,6 +250,7 @@ async def refresh_tools(changed: set[Path] | None = None) -> None:
     pending = {path: entry for path, entry in previous.items() if path in files}
     occupied = {(entry.kind, entry.name) for entry in pending.values()}
 
+    skill_updates: list[tuple[str, str, str]] = []
     for path, kind in sorted(files.items()):
         old = pending.get(path)
         if old is not None and changed is not None and not (
@@ -250,7 +259,7 @@ async def refresh_tools(changed: set[Path] | None = None) -> None:
             continue
 
         try:
-            entry = _read_entry(path, old, kind, occupied)
+            entry, body = _read_entry(path, old, kind, occupied)
         except Exception:
             logger.exception("扩展加载失败，保留可用的上一版 %s", path)
             continue
@@ -259,16 +268,21 @@ async def refresh_tools(changed: set[Path] | None = None) -> None:
             occupied.discard((old.kind, old.name))
         occupied.add((entry.kind, entry.name))
         pending[path] = entry
+        if body is not None:
+            skill_updates.append((str(path), entry.version, body))
 
     if changed is not None and pending == previous:
         return
 
     with anyio.CancelScope(shield=True):
         try:
-            await store.save_plugin_manifest([
-                (entry.kind, entry.name, str(path), entry.version)
-                for path, entry in pending.items()
-            ])
+            await store.save_plugin_manifest(
+                [
+                    (entry.kind, entry.name, str(path), entry.version)
+                    for path, entry in pending.items()
+                ],
+                skill_updates,
+            )
         except BaseException:
             for path, entry in pending.items():
                 if previous.get(path) is not entry and isinstance(entry.payload, ModuleType):
