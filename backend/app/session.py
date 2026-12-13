@@ -1,8 +1,4 @@
-"""事件溯源会话日志：只增不改（append-only），一切皆投影。
-
-Phase 4 升级为写穿（write-through）：事件先落 SQLite 再进内存。
-推给前端的事件一定已经在库里——崩溃窗口为零。
-"""
+"""按轮装载会话日志，事件写入数据库后再供前端和模型使用。"""
 from app import store
 from app.events import Event
 
@@ -23,19 +19,6 @@ class SessionLog:
     @property
     def events(self) -> list[Event]:
         return list(self._events)   # 副本：外部只能读
-
-
-class SessionManager:
-    """内存是缓存，磁盘是真相。重启后第一次 get 自动从库重建。"""
-
-    def __init__(self) -> None:
-        self._cache: dict[str, SessionLog] = {}
-
-    async def get(self, session_id: str) -> SessionLog:
-        if session_id not in self._cache:
-            self._cache[session_id] = SessionLog(
-                session_id, await store.load_events(session_id))
-        return self._cache[session_id]
 
 
 def to_llm_messages(events: list[Event]) -> list[dict]:

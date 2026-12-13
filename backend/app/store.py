@@ -1,10 +1,6 @@
-"""SQLite 事件存储：events 表就是系统的全部记忆。
-
-append-only，和内存版同一个心智模型——只是把日志放到了磁盘上。
-ponytail: 每次操作新开连接，聊天量级足够；升级路径是共享一个
-aiosqlite 连接（它自带写队列）。
-"""
+"""保存项目、会话、聊天事件和扩展清单。"""
 import json
+import time
 from pathlib import Path
 
 import aiosqlite
@@ -12,6 +8,7 @@ import aiosqlite
 from app.events import Event
 
 DB_PATH = Path(__file__).resolve().parent.parent / "my_agent.db"
+DEFAULT_PROJECT = Path(__file__).resolve().parents[2]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS plugin_manifest (
@@ -26,6 +23,19 @@ CREATE TABLE IF NOT EXISTS skill_bodies (
     path TEXT PRIMARY KEY,
     version TEXT NOT NULL,
     body TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -44,15 +54,44 @@ CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, seq);
 async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript(_SCHEMA)
+        await db.execute(
+            "INSERT OR IGNORE INTO projects (id, path) VALUES (1, ?)",
+            (str(DEFAULT_PROJECT),),
+        )
+        # 旧会话归入默认项目，并保留原有标题。
+        await db.execute(
+            """
+            INSERT INTO sessions (id, project_id, title, created)
+            SELECT e.session_id, 1, COALESCE((
+                SELECT SUBSTR(JSON_EXTRACT(first.payload, '$.content'), 1, 30)
+                FROM events AS first
+                WHERE first.session_id = e.session_id AND first.type = 'user_message'
+                ORDER BY first.seq LIMIT 1
+            ), ''), MIN(e.ts)
+            FROM events AS e
+            WHERE NOT EXISTS (SELECT 1 FROM sessions AS s WHERE s.id = e.session_id)
+            GROUP BY e.session_id
+            """
+        )
+        await db.commit()
 
 
 async def save_event(session_id: str, ev: Event) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO events (session_id, seq, type, agent, payload, ts) VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, ev.seq, ev.type, ev.agent,
-             json.dumps(ev.payload, ensure_ascii=False), ev.ts),
+        cursor = await db.execute(
+            """
+            INSERT INTO events (session_id, seq, type, agent, payload, ts)
+            SELECT id, ?, ?, ?, ?, ? FROM sessions WHERE id = ?
+            """,
+            (ev.seq, ev.type, ev.agent, json.dumps(ev.payload, ensure_ascii=False),
+             ev.ts, session_id),
         )
+        if not cursor.rowcount:
+            raise LookupError("会话已删除或不存在")
+        if ev.seq == 1 and ev.type == "user_message":
+            text = ev.payload["content"][len(ev.payload.get("skill_command", "")):]
+            title = " ".join(text.split())[:30] or "新对话"
+            await db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
         await db.commit()
 
 
@@ -72,27 +111,100 @@ async def load_events(session_id: str) -> list[Event]:
     ]
 
 
-async def list_sessions() -> list[dict]:
-    """会话列表：id、事件数、最后活动时间、标题（取第一条用户消息）。"""
+async def list_projects() -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        rows = await db.execute_fetchall("SELECT id, path FROM projects ORDER BY id")
+    return [
+        {"id": id_, "path": path, "name": Path(path).name or path}
+        for id_, path in rows
+    ]
+
+
+async def register_project(path: Path) -> dict:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO projects (path) VALUES (?)", (str(path),))
+        [(id_,)] = await db.execute_fetchall("SELECT id FROM projects WHERE path = ?", (str(path),))
+        await db.commit()
+    return {"id": id_, "path": str(path), "name": path.name or str(path)}
+
+
+async def create_session(project_id: int, session_id: str) -> dict | None:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT session_id, COUNT(*) AS n, MAX(ts) AS updated "
-            "FROM events GROUP BY session_id ORDER BY updated DESC"
-        ) as cur:
-            rows = await cur.fetchall()
-        out = []
-        for r in rows:
-            async with db.execute(
-                "SELECT payload FROM events WHERE session_id = ? AND type = 'user_message' "
-                "ORDER BY seq LIMIT 1",
-                (r["session_id"],),
-            ) as cur:
-                row = await cur.fetchone()
-            title = json.loads(row["payload"]).get("content", "")[:30] if row else "(空会话)"
-            out.append({"session_id": r["session_id"], "title": title,
-                        "n_events": r["n"], "updated": r["updated"]})
-    return out
+        # 查找和创建共用写事务，避免多个窗口同时创建空对话。
+        await db.execute("BEGIN IMMEDIATE")
+        rows = await db.execute_fetchall(
+            """
+            SELECT s.id AS session_id, s.project_id, s.title, s.pinned,
+                   0 AS n_events, s.created AS updated
+            FROM sessions AS s
+            WHERE s.project_id = ?
+              AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = s.id)
+            ORDER BY s.created DESC, s.rowid DESC
+            LIMIT 1
+            """,
+            (project_id,),
+        )
+        if rows:
+            await db.commit()
+            return dict(rows[0]) | {"pinned": bool(rows[0]["pinned"])}
+
+        created = time.time()
+        cursor = await db.execute(
+            """
+            INSERT INTO sessions (id, project_id, created)
+            SELECT ?, id, ? FROM projects WHERE id = ?
+            """,
+            (session_id, created, project_id),
+        )
+        await db.commit()
+    if not cursor.rowcount:
+        return None
+    return {
+        "session_id": session_id, "project_id": project_id, "title": "",
+        "pinned": False, "n_events": 0, "updated": created,
+    }
+
+
+async def has_session(session_id: str) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        return bool(await db.execute_fetchall("SELECT 1 FROM sessions WHERE id = ?", (session_id,)))
+
+
+async def list_sessions() -> list[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        rows = await db.execute_fetchall(
+            """
+            SELECT s.id AS session_id, s.project_id, s.title, s.pinned,
+                   COUNT(e.id) AS n_events, COALESCE(MAX(e.ts), s.created) AS updated
+            FROM sessions AS s LEFT JOIN events AS e ON e.session_id = s.id
+            GROUP BY s.id
+            ORDER BY s.pinned DESC, updated DESC, s.id DESC
+            """
+        )
+    return [dict(row) | {"pinned": bool(row["pinned"])} for row in rows]
+
+
+async def set_title(session_id: str, title: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
+        await db.commit()
+
+
+async def set_pinned(session_id: str, pinned: bool) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("UPDATE sessions SET pinned = ? WHERE id = ?", (pinned, session_id))
+        await db.commit()
+    return bool(cursor.rowcount)
+
+
+async def delete_session(session_id: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        await db.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
+        await db.commit()
+
 
 async def save_plugin_manifest(
     rows: list[tuple[str, str, str, str]],

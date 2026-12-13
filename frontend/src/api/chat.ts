@@ -8,9 +8,55 @@ export interface ChatEvent {
 
 export interface SessionInfo {
   session_id: string
+  project_id: number
   title: string
+  pinned: boolean
   n_events: number
   updated: number
+}
+
+export interface ProjectInfo {
+  id: number
+  name: string
+  path: string
+}
+
+async function request(path: string, options?: RequestInit): Promise<Response> {
+  const response = await fetch(path, options)
+  if (!response.ok) {
+    const error = await response.json().catch(() => null) as { detail?: unknown } | null
+    throw new Error(typeof error?.detail === 'string' ? error.detail : `请求失败（${response.status}）`)
+  }
+  return response
+}
+
+export async function fetchProjects(): Promise<ProjectInfo[]> {
+  return (await request('/api/projects')).json()
+}
+
+export async function pickProject(): Promise<ProjectInfo | null> {
+  return (await request('/api/projects/pick', { method: 'POST' })).json()
+}
+
+export async function createSession(projectId: number): Promise<SessionInfo> {
+  const response = await request('/api/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project_id: projectId }),
+  })
+  return response.json()
+}
+
+export async function setSessionPinned(id: string, pinned: boolean): Promise<void> {
+  await request(`/api/sessions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pinned }),
+  })
+}
+
+export async function deleteSession(id: string): Promise<void> {
+  await request(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export async function streamChat(
@@ -19,12 +65,12 @@ export async function streamChat(
   onEvent: (ev: ChatEvent) => void,
   skill?: string,
 ): Promise<void> {
-  const resp = await fetch('/api/chat', {
+  const resp = await request('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_id: sessionId, content, skill }),
   })
-  if (!resp.ok || !resp.body) throw new Error(`请求失败：${resp.status}`)
+  if (!resp.body) throw new Error('服务端未返回聊天流')
 
   const reader = resp.body.getReader()
   const decoder = new TextDecoder()
@@ -45,15 +91,11 @@ export async function streamChat(
 }
 
 export async function loadHistory(sessionId: string): Promise<ChatEvent[]> {
-  const resp = await fetch(`/api/sessions/${sessionId}/events`)
-  if (!resp.ok) throw new Error(`加载历史失败：${resp.status}`)
-  return resp.json()
+  return (await request(`/api/sessions/${encodeURIComponent(sessionId)}/events`)).json()
 }
 
 export async function fetchSessions(): Promise<SessionInfo[]> {
-  const resp = await fetch('/api/sessions')
-  if (!resp.ok) throw new Error(`加载会话列表失败：${resp.status}`)
-  return resp.json()
+  return (await request('/api/sessions')).json()
 }
 
 export interface SkillInfo {

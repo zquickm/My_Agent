@@ -1,49 +1,129 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { useChatStore } from '../stores/chat'
+import type { SessionInfo } from '../api/chat'
 import AppIcon from './AppIcon.vue'
 
 const store = useChatStore()
 
-// 当前会话置顶（还没有事件进库时标题显示「新对话」），对应 FastGPT 首页的会话列表
-const rows = computed(() => {
-  const current = store.sessions.find((s) => s.session_id === store.sessionId)
-    ?? { session_id: store.sessionId, title: '', n_events: 0, updated: 0 }
-  return [current, ...store.sessions.filter((s) => s.session_id !== store.sessionId)]
-})
+function confirmDelete(session: SessionInfo) {
+  const name = session.title || '新对话'
+  if (window.confirm('确定删除「' + name + '」及其中的全部聊天记录？')) {
+    void store.removeSession(session.session_id)
+  }
+}
 </script>
 
 <template>
   <aside class="panel">
-    <p class="panel-title">聊天</p>
-    <button class="new-chat" @click="store.newSession()">
-      <AppIcon name="refresh" />新对话
-    </button>
-    <div class="rows">
+    <header class="panel-header">
+      <h2 class="panel-title">项目</h2>
       <button
-        v-for="s in rows"
-        :key="s.session_id"
-        class="row"
-        :class="{ current: s.session_id === store.sessionId }"
-        @click="store.switchSession(s.session_id)"
+        type="button"
+        class="icon-button"
+        title="选择文件夹添加项目"
+        aria-label="选择文件夹添加项目"
+        :disabled="store.busy"
+        @click="store.addProject()"
       >
-        <span class="r-title">{{ s.title || '新对话' }}</span>
+        <AppIcon name="plus" />
       </button>
+    </header>
+
+    <div class="rows">
+      <section v-for="project in store.projects" :key="project.id">
+        <button
+          type="button"
+          class="project"
+          :title="project.path"
+          :aria-expanded="store.expandedProjects.has(project.id)"
+          @click="store.toggleProject(project.id)"
+        >
+          <span class="chevron" aria-hidden="true">{{ store.expandedProjects.has(project.id) ? '▾' : '▸' }}</span>
+          <span class="r-title">{{ project.name }}</span>
+        </button>
+        <template v-if="store.expandedProjects.has(project.id)">
+          <button
+            type="button"
+            class="new-chat"
+            :disabled="store.busy"
+            @click="store.newSession(project.id)"
+          >
+            <AppIcon name="plus" />新对话
+          </button>
+          <div
+            v-for="session in store.projectSessions[project.id] ?? []"
+            :key="session.session_id"
+            class="row"
+            :class="{ current: session.session_id === store.sessionId }"
+          >
+            <button
+              type="button"
+              class="session-title"
+              :title="session.title || '新对话'"
+              :aria-current="session.session_id === store.sessionId ? 'true' : undefined"
+              :disabled="store.busy"
+              @click="store.switchSession(session)"
+            >
+              <AppIcon v-if="session.pinned" name="pin" class="pinned-mark" />
+              <span v-if="session.pinned" class="sr-only">已置顶</span>
+              <span class="r-title">{{ session.title || '新对话' }}</span>
+            </button>
+            <div class="row-actions">
+              <button
+                type="button"
+                class="icon-button"
+                aria-label="置顶对话"
+                :title="session.pinned ? '取消置顶' : '置顶对话'"
+                :aria-pressed="session.pinned"
+                :disabled="store.busy"
+                @click="store.togglePinned(session)"
+              >
+                <AppIcon name="pin" />
+              </button>
+              <button
+                type="button"
+                class="icon-button delete"
+                aria-label="删除对话"
+                title="删除对话"
+                :disabled="store.busy"
+                @click="confirmDelete(session)"
+              >
+                <AppIcon name="trash" />
+              </button>
+            </div>
+          </div>
+        </template>
+      </section>
     </div>
   </aside>
 </template>
 
 <style scoped>
-.panel { width: 220px; flex: none; background: #fbfcfd; border-right: 1px solid #eef0f3; padding: 14px 10px; display: flex; flex-direction: column; gap: 12px; }
-.panel-title { margin: 0 4px; font-size: 15px; font-weight: 700; color: #1f2329; }
-
-.new-chat { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 0; width: 100%; background: #fff; border: 1px solid #e2e6ee; border-radius: 10px; color: #3370ff; font-size: 13px; font-weight: 600; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
-.new-chat:hover { border-color: #3370ff; box-shadow: 0 2px 8px rgba(51, 112, 255, 0.12); }
-.new-chat .icon { width: 15px; height: 15px; }
-
-.rows { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.row { padding: 9px 12px; border: none; background: transparent; border-radius: 9px; font-size: 13px; color: #3f4550; cursor: pointer; text-align: left; }
-.row:hover { background: #f0f2f5; }
-.row.current { background: #e9f1ff; color: #3370ff; font-weight: 600; }
-.r-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel { width: 220px; flex: none; background: #fbfcfd; border-right: 1px solid #eef0f3; padding: 14px 10px; display: flex; flex-direction: column; gap: 8px; }
+.panel-header { display: flex; align-items: center; justify-content: space-between; }
+.panel-title { margin: 0 4px; font-size: 15px; color: #1f2329; }
+.rows { flex: 1; min-height: 0; overflow-y: auto; }
+.project, .new-chat, .session-title { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 8px; border: 0; background: transparent; border-radius: 8px; font: inherit; font-size: 13px; color: #3f4550; text-align: left; cursor: pointer; }
+.project { font-weight: 600; }
+.chevron { width: 12px; flex: none; color: #6b7280; }
+.new-chat { padding-left: 22px; color: #235bd7; }
+.project:hover, .new-chat:hover, .row:hover { background: #f0f2f5; }
+.row { display: flex; align-items: center; margin: 2px 0 2px 12px; border-radius: 8px; }
+.row.current { background: #e9f1ff; }
+.row.current .session-title { color: #235bd7; font-weight: 600; }
+.session-title { flex: 1; }
+.r-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-actions { display: flex; flex: none; width: 0; overflow: hidden; opacity: 0; pointer-events: none; }
+.row:hover .row-actions, .row:has(:focus-visible) .row-actions { width: auto; opacity: 1; pointer-events: auto; padding-right: 2px; }
+.icon-button { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; color: #4b5563; background: transparent; cursor: pointer; }
+.icon-button:hover { background: #e4e9f1; }
+.icon-button[aria-pressed="true"] { color: #235bd7; }
+.icon-button.delete:hover { color: #b42318; background: #feeceb; }
+.icon { width: 14px; height: 14px; flex: none; }
+button:disabled { opacity: 0.55; cursor: default; }
+button:focus-visible { outline: 2px solid #3370ff; outline-offset: -2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+@media (hover: none) {
+  .row.current .row-actions { width: auto; opacity: 1; pointer-events: auto; padding-right: 2px; }
+}
 </style>
