@@ -1,0 +1,16 @@
+default_model: deepseek-flash
+models:
+  deepseek-flash:
+    name: DeepSeek Flash
+    reasoning:
+      levels: ["off", "low", "high", "max"]
+      default: high
+      format: thinking
+    replay_reasoning: true
+  deepseek-v4-pro:
+    name: DeepSeek V4 Pro
+    reasoning:
+      levels: ["off", "low", "high", "max"]
+      default: high
+      format: thinking
+    replay_reasoning: true

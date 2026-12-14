@@ -14,8 +14,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.types import Receive, Scope, Send
 
-from app import llm, plugins, store, tools
-from app.events import sse
+from app import llm, models, plugins, store, tools
+from app.agent_manager import AgentManager, available_roles, default_spec
+from app.agents import AgentSpec, TemporaryAgent
+from app.events import Event, sse
+from app.workspace import project_root
 from app.loop import run_turn
 from app.session import SessionLog
 
@@ -39,6 +42,7 @@ async def lifespan(app: FastAPI):
 
 
 _active_sessions: set[str] = set()
+_managers: dict[str, AgentManager] = {}
 
 
 @contextmanager
@@ -103,6 +107,9 @@ class ChatRequest(BaseModel):
     session_id: str
     content: str
     skill: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    temporary_agents: tuple[TemporaryAgent, ...] = Field(default=(), max_length=12)
 
 
 class NewSessionRequest(BaseModel):
@@ -206,6 +213,11 @@ async def session_events(session_id: str):
     return [event.model_dump() for event in await store.load_events(session_id)]
 
 
+@app.get("/api/models")
+async def available_models():
+    return {"default_model": models.catalog.default_model, "models": models.list_models()}
+
+
 @app.get("/api/tools")
 async def list_tools():
     """返回当前生效的工具及其版本。"""
@@ -215,15 +227,85 @@ async def list_tools():
 @app.get("/api/skills")
 async def list_skills():
     """返回当前生效的技能名称、描述和版本。"""
+    spec = default_spec()
     return [
         {"name": item.name, "description": item.description, "version": item.version}
         for item in plugins.entries("skill")
+        if spec.permits_skill(item.name)
     ]
+
+
+@app.get("/api/agents")
+async def list_agents():
+    """列出已加载的角色，避免公开系统提示词。"""
+    parent = default_spec()
+    items = [plugins.get("agent", "default"), *available_roles().values()]
+    return [
+        {"name": item.name, "description": item.description, "version": item.version,
+         "source": "preset",
+         "model": item.payload.model or parent.model or models.catalog.default_model}
+        for item in items if item and isinstance(item.payload, AgentSpec)
+    ]
+
+
+@app.post("/api/sessions/{session_id}/agents/{agent_id}/runs/{run_id}/interrupt", status_code=204)
+async def interrupt_child(session_id: str, agent_id: str, run_id: str):
+    """网页只中断指定的子任务，不占用主聊天的会话锁。"""
+    manager = _managers.get(session_id)
+    if manager is None or not manager.interrupt(agent_id, run_id):
+        raise HTTPException(409, "子任务已结束或不属于该会话")
+    return Response(status_code=204)
+
+
+async def stream_turn(log: SessionLog, instructions: str, manager: AgentManager):
+    """推理和发送分开进行，主模型等待工具时仍然推送并行任务的进度。"""
+    frames: asyncio.Queue[str | None] = asyncio.Queue(maxsize=128)
+
+    async def publish(event: Event):
+        await frames.put(sse(event))
+
+    async def report(event: Event):
+        await log.append(event.type, agent=event.agent, **event.payload)
+
+    closing = False
+
+    async def drive():
+        try:
+            async with aclosing(run_turn(
+                log, instructions, spec=manager.parent_spec, manager=manager,
+            )) as events:
+                async for _ in events:
+                    pass
+        finally:
+            if not closing:
+                await frames.put(None)
+
+    log.observer = publish
+    manager.observer = report
+    _managers[log.session_id] = manager
+    task = asyncio.create_task(drive())
+    try:
+        while (frame := await frames.get()) is not None:
+            yield frame
+        await task
+    finally:
+        with anyio.CancelScope(shield=True):
+            _managers.pop(log.session_id, None)
+            manager.observer = None
+            log.observer = None
+            closing = True
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest, request: Request):
     """创建聊天流，在允许对话开始后取用当前技能版本。"""
+    try:
+        spec = default_spec().resolve(req.model, req.reasoning_effort)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
     async def stream() -> AsyncGenerator[str, None]:
         """记录用户消息、模型输出和结束事件。"""
         log = SessionLog(req.session_id, await store.load_events(req.session_id))
@@ -233,6 +315,13 @@ async def chat(req: ChatRequest, request: Request):
             """保存一个会话事件并编码成 SSE 消息。"""
             return sse(await log.append(type_, **payload))
 
+        try:
+            manager = AgentManager(req.session_id, temporary_agents=req.temporary_agents)
+        except ValueError as exc:
+            yield sse(Event(type="error", payload={"message": str(exc)}))
+            yield sse(Event(type="done"))
+            return
+        manager.parent_spec = spec
         skill_name = req.skill
         skill_command = None
         if skill_name is None:
@@ -242,7 +331,7 @@ async def chat(req: ChatRequest, request: Request):
                 skill_name = match.group(1)
                 skill_command = match.group(0)
 
-        skill = plugins.get("skill", skill_name) if skill_name is not None else None
+        skill = plugins.get("skill", skill_name) if skill_name and spec.permits_skill(skill_name) else None
         message = {"content": req.content}
         if skill is not None:
             message["skill"] = skill.name
@@ -252,28 +341,43 @@ async def chat(req: ChatRequest, request: Request):
         yield await emit("user_message", **message)
         task_text = req.content[len(message.get("skill_command", "")):]
         title_task = (
-            asyncio.create_task(llm.summarize_title(task_text)) if first_message else None
+            asyncio.create_task(llm.summarize_title(task_text, model=spec.model)) if first_message else None
         )
+        default = plugins.get("agent", "default")
         try:
-            yield await emit("agent_start")
+            yield await emit("agent_start", role="default", version=default.version if default else None,
+                             model=spec.model, reasoning_effort=spec.reasoning_effort)
             try:
                 instructions = ""
-                if skill_name is not None and skill is None:
-                    raise ValueError(f"未知技能：{skill_name}")
-                if skill is not None:
-                    instructions = await plugins.read_skill_body(skill)
+                if skill_name is not None:
+                    yield await emit("skill_start", name=skill_name, version=skill.version if skill else None,
+                                     description=skill.description if skill else "")
+                    try:
+                        if skill is None:
+                            raise llm.TurnError(f"未知技能：{skill_name}")
+                        instructions = await plugins.read_skill_body(skill)
+                    except Exception as exc:
+                        yield await emit("skill_end", name=skill_name, failed=True, message=str(exc))
+                        raise
+                    yield await emit("skill_end", name=skill.name, failed=False)
 
-                async with aclosing(run_turn(log, instructions)) as frames:
-                    async for frame in frames:
-                        yield frame
+                token = project_root.set(await store.project_for_session(req.session_id))
+                try:
+                    async with aclosing(stream_turn(log, instructions, manager)) as frames:
+                        async for frame in frames:
+                            yield frame
+                finally:
+                    project_root.reset(token)
             except Exception as exc:
-                yield await emit("error", message=str(exc))
+                yield await emit("error", message=llm.error_message(exc))
 
             yield await emit("agent_end")
             if title_task is not None and (title := await title_task):
                 await store.set_title(req.session_id, title)
             yield await emit("done")
         finally:
+            with anyio.CancelScope(shield=True):
+                await manager.close()
             if title_task is not None and not title_task.done():
                 title_task.cancel()
                 await asyncio.gather(title_task, return_exceptions=True)

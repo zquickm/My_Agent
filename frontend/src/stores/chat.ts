@@ -1,5 +1,8 @@
 import { computed, ref } from 'vue'
+import { resolveSelection, restoreSelection, type Selection } from './models'
+import { fetchModels, type ModelCatalog } from '../api/chat'
 import { defineStore } from 'pinia'
+import { finishParts, foldPart, type Part } from './activity'
 import {
   createSession, deleteSession, fetchProjects, fetchSessions, loadHistory, pickProject,
   setSessionPinned, streamChat, type ChatEvent, type ProjectInfo, type SessionInfo,
@@ -11,6 +14,10 @@ export interface ChatNode {
   text: string
   skill?: string
   done: boolean
+  parts: Part[]
+  lastSeq: number
+  lastTime: number
+  failed?: boolean
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -20,6 +27,25 @@ export const useChatStore = defineStore('chat', () => {
   const sessionId = ref(localStorage.getItem('my_agent_session') ?? '')
   const projectId = ref(Number(localStorage.getItem('my_agent_project')) || 1)
   const sessions = ref<SessionInfo[]>([])
+  const catalog = ref<ModelCatalog>({ default_model: '', models: [] })
+  const choice = ref<Selection>({ model: '', reasoning_effort: null })
+  const currentModel = computed(() => catalog.value.models.find(m => m.id === choice.value.model))
+  const latest = 'my_agent_last_model'
+  const draftKey = (id: string) => 'my_agent_model_' + id
+
+  function restoreModel(id: string, history: ChatEvent[]) {
+    choice.value = restoreSelection(catalog.value, history,
+      id ? localStorage.getItem(draftKey(id)) : null, localStorage.getItem(latest))
+  }
+
+  function choose(model: string, effort?: string) {
+    if (busy.value) return
+    choice.value = resolveSelection(catalog.value, model, effort)
+    const saved = JSON.stringify(choice.value)
+    localStorage.setItem(latest, saved)
+    if (sessionId.value) localStorage.setItem(draftKey(sessionId.value), saved)
+  }
+
   const projects = ref<ProjectInfo[]>([])
   const expandedProjects = ref(new Set<number>())
   const expandedKey = 'my_agent_expanded_projects'
@@ -34,11 +60,17 @@ export const useChatStore = defineStore('chat', () => {
     }
     return groups
   })
-  let openSeq: number | null = null
+  function finish(ts?: number) {
+    const node = nodes.value.at(-1)
+    if (node?.role !== 'assistant' || node.done) return
+    finishParts(node.parts, ts ?? node.lastTime, node.failed)
+    node.done = true
+  }
 
   function fold(ev: ChatEvent) {
     switch (ev.type) {
       case 'user_message': {
+        finish()
         const { content, skill, skill_command } = ev.payload
         const rawText = String(content ?? '')
         const text = typeof skill_command === 'string'
@@ -47,6 +79,7 @@ export const useChatStore = defineStore('chat', () => {
         nodes.value.push({
           seq: ev.seq,
           role: 'user',
+          parts: [], lastSeq: ev.seq, lastTime: ev.ts,
           text,
           skill: typeof skill === 'string' ? skill : undefined,
           done: true,
@@ -54,29 +87,33 @@ export const useChatStore = defineStore('chat', () => {
         break
       }
       case 'agent_start':
-        nodes.value.push({ seq: ev.seq, role: 'assistant', text: '', done: false })
-        openSeq = ev.seq
+        finish()
+        nodes.value.push({ seq: ev.seq, role: 'assistant', text: '', done: false,
+          parts: [], lastSeq: ev.seq, lastTime: ev.ts })
         break
-      case 'text_delta': {
-        const node = nodes.value.find((n) => n.seq === openSeq)
-        if (node) node.text += String(ev.payload.content ?? '')
+      case 'agent_end':
+      case 'done':
+        finish(ev.ts)
         break
-      }
-      case 'agent_end': {
-        const node = nodes.value.find((n) => n.seq === openSeq)
-        if (node) node.done = true
-        openSeq = null
-        break
-      }
-      case 'error':
+      case 'error': {
         error.value = String(ev.payload.message ?? '未知错误')
+        const node = nodes.value.at(-1)
+        if (node?.role === 'assistant' && !node.done) node.failed = true
         break
+      }
+      default: {
+        const node = nodes.value.at(-1)
+        if (!node || node.role !== 'assistant' || node.done) break
+        node.lastSeq = ev.seq
+        node.lastTime = ev.ts
+        foldPart(node.parts, ev)
+        break
+      }
     }
   }
 
   function resetView() {
     nodes.value = []
-    openSeq = null
     error.value = ''
   }
 
@@ -103,12 +140,15 @@ export const useChatStore = defineStore('chat', () => {
     sessionId.value = id
     localStorage.setItem('my_agent_session', id)
     resetView()
+    restoreModel(id, history)
     for (const event of history) fold(event)
+    finish()
   }
 
   function init() {
     return perform(async () => {
-      const [allProjects, allSessions] = await Promise.all([fetchProjects(), fetchSessions()])
+      const [allProjects, allSessions, models] = await Promise.all([fetchProjects(), fetchSessions(), fetchModels()])
+      catalog.value = models
       projects.value = allProjects
       sessions.value = allSessions
       const session = allSessions.find(item => item.session_id === sessionId.value)
@@ -162,6 +202,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!sessions.value.some(item => item.session_id === session.session_id)) {
       sessions.value.unshift(session)
     }
+    restoreModel(session.session_id, [])
     sessionId.value = session.session_id
     localStorage.setItem('my_agent_session', session.session_id)
     resetView()
@@ -181,6 +222,7 @@ export const useChatStore = defineStore('chat', () => {
   function removeSession(id: string) {
     return perform(async () => {
       await deleteSession(id)
+      localStorage.removeItem(draftKey(id))
       sessions.value = sessions.value.filter(item => item.session_id !== id)
       if (sessionId.value === id) await selectSession('')
     })
@@ -193,14 +235,20 @@ export const useChatStore = defineStore('chat', () => {
         await openNewSession()
       }
       try {
-        await streamChat(sessionId.value, content, fold, skill)
+        const { model, reasoning_effort } = choice.value
+        await streamChat(sessionId.value, content, ev => {
+          if (ev.type === 'agent_start') localStorage.removeItem(draftKey(sessionId.value))
+          fold(ev)
+        }, model, reasoning_effort, skill)
       } finally {
+        finish()
         sessions.value = await fetchSessions().catch(() => sessions.value)
       }
     })
   }
 
   return {
+    catalog, choice, currentModel, choose,
     nodes, busy, error, sessionId, sessions, projects, projectId, projectSessions,
     expandedProjects, init, addProject, toggleProject, switchSession, newSession, togglePinned, removeSession, send,
   }

@@ -38,6 +38,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     created REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS child_turns (
+    turn_id INTEGER PRIMARY KEY,
+    parent_id TEXT NOT NULL,
+    child_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    version TEXT NOT NULL,
+    events TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_child_turns ON child_turns(parent_id, child_id, turn_id);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -58,22 +68,20 @@ async def init_db() -> None:
             "INSERT OR IGNORE INTO projects (id, path) VALUES (1, ?)",
             (str(DEFAULT_PROJECT),),
         )
-        # 旧会话归入默认项目，并保留原有标题。
-        await db.execute(
-            """
-            INSERT INTO sessions (id, project_id, title, created)
-            SELECT e.session_id, 1, COALESCE((
-                SELECT SUBSTR(JSON_EXTRACT(first.payload, '$.content'), 1, 30)
-                FROM events AS first
-                WHERE first.session_id = e.session_id AND first.type = 'user_message'
-                ORDER BY first.seq LIMIT 1
-            ), ''), MIN(e.ts)
-            FROM events AS e
-            WHERE NOT EXISTS (SELECT 1 FROM sessions AS s WHERE s.id = e.session_id)
-            GROUP BY e.session_id
-            """
-        )
         await db.commit()
+
+
+def _stored_payload(ev: Event) -> dict:
+    """仅在本地存储时附加模型上下文及其来源。"""
+    if ev.reasoning_content is None:
+        return ev.payload
+    return {**ev.payload, "_reasoning_content": ev.reasoning_content, "_context_scope": ev.context_scope}
+
+
+def _restore_event(data: dict) -> Event:
+    reasoning = data["payload"].pop("_reasoning_content", None)
+    scope = data["payload"].pop("_context_scope", None)
+    return Event(**data, reasoning_content=reasoning, context_scope=scope)
 
 
 async def save_event(session_id: str, ev: Event) -> None:
@@ -83,7 +91,7 @@ async def save_event(session_id: str, ev: Event) -> None:
             INSERT INTO events (session_id, seq, type, agent, payload, ts)
             SELECT id, ?, ?, ?, ?, ? FROM sessions WHERE id = ?
             """,
-            (ev.seq, ev.type, ev.agent, json.dumps(ev.payload, ensure_ascii=False),
+            (ev.seq, ev.type, ev.agent, json.dumps(_stored_payload(ev), ensure_ascii=False),
              ev.ts, session_id),
         )
         if not cursor.rowcount:
@@ -105,10 +113,21 @@ async def load_events(session_id: str) -> list[Event]:
         ) as cur:
             rows = await cur.fetchall()
     return [
-        Event(type=r["type"], agent=r["agent"], payload=json.loads(r["payload"]),
-              seq=r["seq"], ts=r["ts"])
+        _restore_event({**dict(r), "payload": json.loads(r["payload"])})
         for r in rows
     ]
+
+
+async def project_for_session(session_id: str) -> Path:
+    """项目根目录只能由会话归属决定，模型不能传入。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        rows = await db.execute_fetchall(
+            "SELECT p.path FROM projects p JOIN sessions s ON s.project_id=p.id WHERE s.id=?",
+            (session_id,),
+        )
+    if not rows:
+        raise LookupError("会话不存在")
+    return Path(rows[0][0])
 
 
 async def list_projects() -> list[dict]:
@@ -201,9 +220,36 @@ async def set_pinned(session_id: str, pinned: bool) -> bool:
 
 async def delete_session(session_id: str) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM child_turns WHERE parent_id = ?", (session_id,))
         await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         await db.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
         await db.commit()
+
+
+async def save_child_turn(parent: str, child: str, role: str, version: str, events: list[Event]) -> None:
+    """在主会话仍存在时，将子会话的一轮完整事件写入同一行。"""
+    data = json.dumps([ev.model_dump() | {"payload": _stored_payload(ev)} for ev in events], ensure_ascii=False)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """INSERT INTO child_turns (parent_id, child_id, role, version, events)
+               SELECT id, ?, ?, ?, ? FROM sessions WHERE id = ?""",
+            (child, role, version, data, parent),
+        )
+        if not cursor.rowcount:
+            raise LookupError("主会话不存在")
+        await db.commit()
+
+
+async def load_child(parent: str, child: str) -> tuple[str, list[Event]]:
+    """只能从本主会话恢复子智能体，按写入顺序重放历史。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        rows = await db.execute_fetchall(
+            "SELECT role, events FROM child_turns WHERE parent_id=? AND child_id=? ORDER BY turn_id",
+            (parent, child),
+        )
+    if not rows:
+        raise ValueError("当前对话中没有该子会话的已完成记录")
+    return rows[-1][0], [_restore_event(ev) for _, data in rows for ev in json.loads(data)]
 
 
 async def save_plugin_manifest(

@@ -7,7 +7,7 @@ import time
 
 from pydantic import BaseModel, Field
 
-# Phase 1 用到的类型；Phase 3 会加入 tool_call / tool_result
+# 聊天记录与执行过程共用一条事件流。
 EVENT_TYPES = (
     "user_message",   # payload: content   用户发言
     "agent_start",    #                    agent 开始处理这一轮
@@ -16,7 +16,10 @@ EVENT_TYPES = (
     "error",          # payload: message   出错
     "done",           #                    整轮结束（SSE 流的收尾信号）
     "tool_call",      # payload: call_id, name, arguments
-    "tool_result"     # payload: call_id, name, output
+    "tool_result",
+    "skill_start", "skill_end",
+    "subagent_start", "subagent_text_delta", "subagent_tool_call",
+    "subagent_tool_result", "subagent_end",
 )
 
 
@@ -26,6 +29,9 @@ class Event(BaseModel):
     payload: dict = {}
     seq: int = 0               # 在会话日志里的序号，append 时分配
     ts: float = Field(default_factory=time.time)
+    # 仅供模型协议恢复，禁止经 SSE、会话接口或调试表示公开。
+    context_scope: str | None = Field(default=None, exclude=True, repr=False)
+    reasoning_content: str | None = Field(default=None, exclude=True, repr=False)
 
 def sse(ev: Event) -> str:
     """一条事件 → 一帧 SSE（data: {json} + 空行）。"""

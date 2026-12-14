@@ -9,6 +9,7 @@ import ChatView from './views/ChatView.vue'
 const section = ref('home') // 首页（聊天）| 工作台 | 知识库 | 账号
 const activeModule = ref('skills') // 工作台下当前选中的模块
 const navHidden = ref(false) // 最左全局导航栏折叠状态
+const drawer = ref(false)
 
 // 预留模块的展示名；后续每接入一个后端能力，就把对应的占位分支换成真视图组件
 const labels: Record<string, string> = {
@@ -24,7 +25,11 @@ const labels: Record<string, string> = {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ drawer }" @keydown.esc="drawer = false">
+    <button type="button" class="drawer-toggle" :aria-expanded="drawer"
+      :aria-label="drawer ? '收起菜单' : '展开菜单'" @click="drawer = !drawer; navHidden = false">
+      <AppIcon name="panel" />
+    </button>
     <SideBar v-if="!navHidden" :active="section" @navigate="section = $event" />
 
     <!-- 导航栏折叠开关：固定在品牌行位置，收起后停留在原处（落在聊天面板头部行） -->
@@ -70,4 +75,17 @@ const labels: Record<string, string> = {
 .ph-icon { width: 30px; height: 30px; color: #7c5cff; }
 .placeholder-card h2 { margin: 14px 0 8px; font-size: 20px; color: #23262e; }
 .placeholder-card p { margin: 0; font-size: 13px; color: #8a9099; }
+.drawer-toggle { display: none; }
+@media (max-width: 760px) {
+  .shell { height: 100dvh; }
+  .nav-toggle, .shell:not(.drawer) > .nav, .shell:not(.drawer) > .panel { display: none; }
+  .drawer-toggle {
+    display: grid; place-items: center; position: absolute; top: 12px; left: 9px; z-index: 12;
+    width: 32px; height: 32px; border: 0; background: #fff; border-radius: 7px; color: #555e6a;
+  }
+  .drawer-toggle .icon { width: 18px; height: 18px; }
+  .drawer > .nav { width: 40%; padding-top: 52px; min-width: 0; }
+  .drawer > .panel { flex: 1; min-width: 0; }
+  .drawer > .main { display: none; }
+}
 </style>

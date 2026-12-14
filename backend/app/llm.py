@@ -7,10 +7,12 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from hashlib import sha256
 
-from openai import AsyncOpenAI, OpenAIError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, BadRequestError, OpenAIError
 
-from app.config import API_KEY, BASE_URL, MODEL
+from app import models
+from app.config import API_KEY, BASE_URL
 
 client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
 
@@ -27,24 +29,89 @@ class LLMChunk:
     text: str | None = None
     finish: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    context_scope: str | None = field(default=None, repr=False)
+    reasoning_content: str | None = field(default=None, repr=False)
+
+
+class TurnError(RuntimeError):
+    """可以安全展示给用户的本轮执行错误。"""
+
+
+def error_message(exc: Exception) -> str:
+    """将常见模型异常转换为可公开的提示，避免泄露请求体和密钥。"""
+    if isinstance(exc, TurnError):
+        return str(exc)
+    if isinstance(exc, APIStatusError):
+        if exc.status_code == 400 and "reasoning_content" in str(exc):
+            return "模型接口拒绝了缺少思考上下文的请求（HTTP 400），请新建对话重试。"
+        reason = {
+            400: "请求参数或对话历史不符合模型要求", 401: "请检查模型密钥",
+            402: "模型账户余额不足", 403: "当前账户无权访问此模型",
+            404: "请检查模型名称和接口地址", 429: "请求过于频繁，请稍后重试",
+        }.get(exc.status_code, "请检查模型服务状态")
+        return f"模型接口错误（HTTP {exc.status_code}），{reason}。"
+    if isinstance(exc, APIConnectionError):
+        return "无法连接模型服务，请检查网络和接口地址。"
+    return f"执行失败（{type(exc).__name__}），请查看后端日志。"
+
+
+def context_scope(model: str) -> str:
+    """专有上下文只传回相同地址的相同模型。"""
+    return sha256(json.dumps([BASE_URL, model]).encode()).hexdigest()
 
 
 async def stream_completion(
-    messages: list[dict], tools_schema: list[dict] | None = None
+    messages: list[dict], tools_schema: list[dict] | None = None, *,
+    model: str | None = None, reasoning_effort: str | None = None,
 ) -> AsyncIterator[LLMChunk]:
-    stream = await client.chat.completions.create(
-        model=MODEL,
-        messages=messages,
-        stream=True,
-        tools=tools_schema or None,
-    )
+    model, effort = models.resolve_model(model, reasoning_effort)
+    config = models.get_model(model)
+    scope = context_scope(model)
+    thinking = config.reasoning and config.reasoning.format == "thinking"
+    replay = config.replay_reasoning and effort != "off" and bool(tools_schema)
+    prepared = []
+    has_runtime = False
+    for original in messages:
+        message = original.copy()
+        origin = message.pop("_context_scope", None)
+        reasoning = message.pop("reasoning_content", None)
+        runtime = message.pop("_runtime", False)
+        if replay and message["role"] == "assistant":
+            if runtime:
+                has_runtime = True
+                message["reasoning_content"] = ""
+            elif origin == scope and reasoning is not None:
+                message["reasoning_content"] = reasoning
+        prepared.append(message)
+
+    params = dict(model=model, stream=True, messages=prepared)
+    if tools_schema:
+        params["tools"] = tools_schema
+    if thinking:
+        params["extra_body"] = {"thinking": {"type": "disabled" if effort == "off" else "enabled"}}
+    if effort is not None and not (thinking and effort == "off"):
+        params["reasoning_effort"] = effort
+    try:
+        stream = await client.chat.completions.create(**params)
+    except BadRequestError as exc:
+        # 只对自动补收记录引起的协议问题尝试一次降级。
+        if not (thinking and has_runtime and "reasoning_content" in str(exc)):
+            raise
+        params.pop("reasoning_effort", None)
+        params["extra_body"] = {"thinking": {"type": "disabled"}}
+        params["messages"] = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in prepared]
+        stream = await client.chat.completions.create(**params)
     pending: dict[int, dict] = {}   # 参数碎片装配台：index -> {id, name, args}
+    reasoning: list[str] = []
 
     async for chunk in stream:
         if not chunk.choices:
             continue
         choice = chunk.choices[0]
         delta = choice.delta
+        fragment = getattr(delta, "reasoning_content", None)
+        if isinstance(fragment, str):
+            reasoning.append(fragment)
         if delta.content:
             yield LLMChunk(text=delta.content)
         for tc in delta.tool_calls or []:
@@ -64,15 +131,19 @@ async def stream_completion(
                 except json.JSONDecodeError:
                     args = {}
                 calls.append(ToolCall(id=s["id"], name=s["name"], arguments=args))
-            yield LLMChunk(finish=choice.finish_reason, tool_calls=calls)
+            yield LLMChunk(
+                finish=choice.finish_reason, tool_calls=calls,
+                context_scope=scope, reasoning_content="".join(reasoning) if reasoning and replay else None,
+            )
 
-async def summarize_title(content: str) -> str:
+
+async def summarize_title(content: str, *, model: str | None = None) -> str:
     if not content.strip():
         return ""
     try:
         async with asyncio.timeout(8):
             result = await client.with_options(max_retries=0).chat.completions.create(
-                model=MODEL,
+                model=model or models.catalog.default_model,
                 messages=[
                     {
                         "role": "system",

@@ -1,4 +1,4 @@
-"""发现、刷新工具和技能，并在对话之间切换版本。"""
+"""发现、刷新工具、技能和智能体，并在对话之间切换版本。"""
 
 import ast
 import importlib.util
@@ -19,22 +19,24 @@ from pydantic import BaseModel
 from watchfiles import awatch
 
 from app import store
+from app.agents import AgentHeader, AgentSpec
 from app.config import BASE_DIR
 
 TOOL_DIR = BASE_DIR / "app" / "tool_plugins"
+AGENT_DIR = BASE_DIR / "agents"
 SKILL_DIR = BASE_DIR / "skills"
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class Entry:
-    """保存已生效的版本及其工具模块或技能路径。"""
+    """保存已生效的版本及其工具模块、技能路径或角色定义。"""
 
     kind: str
     name: str
     description: str
     version: str
-    payload: ModuleType | Path
+    payload: ModuleType | Path | AgentSpec
 
 
 class Gate:
@@ -181,29 +183,28 @@ def _load_tool(path: Path, source: str, fields: tuple[str, str, str]) -> Entry:
     return Entry("tool", *fields, module)
 
 
-def _read_skill(source: str) -> tuple[tuple[str, str, str], str]:
-    """校验技能元信息和正文，供刷新时写入磁盘。"""
+def _read_markdown(source: str) -> tuple[dict, str]:
+    """解析技能与智能体共用的文件头和正文。"""
     lines = source.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
-        raise ValueError("SKILL.md 缺少 YAML 文件头")
+        raise ValueError("扩展文件缺少 YAML 文件头")
 
     end = next(
         (i for i, line in enumerate(lines[1:], 1) if line.strip() == "---"),
         None,
     )
     if end is None:
-        raise ValueError("SKILL.md 的 YAML 文件头未结束")
+        raise ValueError("扩展文件的 YAML 文件头未结束")
 
     fields = yaml.safe_load("".join(lines[1:end]))
     if not isinstance(fields, dict):
-        raise ValueError("SKILL.md 的 YAML 文件头必须是键值映射")
+        raise ValueError("扩展文件的 YAML 文件头必须是键值映射")
 
     body = "".join(lines[end + 1:]).strip()
     if not body:
-        raise ValueError("技能正文不能为空")
+        raise ValueError("扩展正文不能为空")
 
-    metadata = _metadata(fields.get("name"), fields.get("description"), fields.get("version"))
-    return metadata, body
+    return fields, body
 
 
 async def read_skill_body(entry: Entry) -> str:
@@ -224,7 +225,8 @@ def _read_entry(
     if kind == "tool":
         fields = _tool_metadata(source, path)
     else:
-        fields, body = _read_skill(source)
+        header, body = _read_markdown(source)
+        fields = _metadata(header.get("name"), header.get("description"), header.get("version"))
     name, _, version = fields
 
     if previous is not None and previous.version == version:
@@ -234,6 +236,12 @@ def _read_entry(
 
     if kind == "tool":
         return _load_tool(path, source, fields), None
+    if kind == "agent":
+        role = AgentHeader.model_validate(header)
+        if role.name == "fork":
+            raise ValueError("fork 是创建模式，请使用其他角色名")
+        assert body is not None
+        return Entry("agent", *fields, role.spec(body, role.model, role.reasoning_effort)), None
     return Entry("skill", *fields, path), body
 
 
@@ -246,6 +254,9 @@ async def refresh_tools(changed: set[Path] | None = None) -> None:
         path: "skill" for path in SKILL_DIR.glob("*/SKILL.md") if path.is_file()
     })
 
+    files.update({
+        path: "agent" for path in AGENT_DIR.glob("*/AGENT.md") if path.is_file()
+    })
     previous = _entries
     pending = {path: entry for path, entry in previous.items() if path in files}
     occupied = {(entry.kind, entry.name) for entry in pending.values()}
@@ -302,7 +313,9 @@ async def watch_plugins(gate: Gate, *, task_status: TaskStatus[None]) -> None:
     TOOL_DIR.mkdir(parents=True, exist_ok=True)
     SKILL_DIR.mkdir(parents=True, exist_ok=True)
 
+    AGENT_DIR.mkdir(parents=True, exist_ok=True)
     watcher = awatch(
+        AGENT_DIR,
         TOOL_DIR,
         SKILL_DIR,
         debounce=250,

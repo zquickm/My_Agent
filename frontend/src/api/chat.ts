@@ -59,16 +59,34 @@ export async function deleteSession(id: string): Promise<void> {
   await request(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
+export interface ModelInfo {
+  id: string
+  name: string
+  reasoning_levels: string[]
+  default_effort: string | null
+}
+
+export interface ModelCatalog {
+  default_model: string
+  models: ModelInfo[]
+}
+
+export async function fetchModels(): Promise<ModelCatalog> {
+  return (await request('/api/models')).json()
+}
+
 export async function streamChat(
   sessionId: string,
   content: string,
   onEvent: (ev: ChatEvent) => void,
+  model: string,
+  reasoningEffort: string | null,
   skill?: string,
 ): Promise<void> {
   const resp = await request('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, content, skill }),
+    body: JSON.stringify({ session_id: sessionId, content, skill, model, reasoning_effort: reasoningEffort }),
   })
   if (!resp.body) throw new Error('服务端未返回聊天流')
 
@@ -92,6 +110,11 @@ export async function streamChat(
 
 export async function loadHistory(sessionId: string): Promise<ChatEvent[]> {
   return (await request(`/api/sessions/${encodeURIComponent(sessionId)}/events`)).json()
+}
+
+export async function interruptAgent(sessionId: string, agentId: string, runId: string) {
+  const [session, agent, run] = [sessionId, agentId, runId].map(encodeURIComponent)
+  await request(`/api/sessions/${session}/agents/${agent}/runs/${run}/interrupt`, { method: 'POST' })
 }
 
 export async function fetchSessions(): Promise<SessionInfo[]> {
