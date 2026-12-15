@@ -5,10 +5,13 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import anyio
+from fastapi import HTTPException
 import httpx2
 from fastapi.testclient import TestClient
 
@@ -276,6 +279,32 @@ class Runtime(Fixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual({e.agent: e.payload["status"] for e in progress if e.type == "subagent_end"},
                          {child: "interrupted", other["agent_id"]: "completed"})
 
+    async def test_child_result_is_final_while_publishing_end(self):
+        ending = asyncio.Event()
+        release = asyncio.Event()
+        statuses = []
+
+        async def observe(event):
+            if event.type == "subagent_end":
+                statuses.append(event.payload["status"])
+                ending.set()
+                await release.wait()
+
+        self.m.observer = observe
+        run = await self.spawn("已完成")
+        child = run["agent_id"]
+        try:
+            await asyncio.wait_for(ending.wait(), timeout=5)
+            accepted = self.m.interrupt(child, run["run_id"])
+            self.m.cancel_children()
+        finally:
+            release.set()
+        result = await self.control("interrupt_agent", child)
+        self.assertFalse(accepted)
+        self.assertEqual(statuses, ["completed"])
+        self.assertEqual(result["status"], statuses[0])
+        self.assertIn("已完成", result["answer"])
+
     async def test_forbidden_tool(self):
         with patch("app.tools.execute") as execute, self.assertLogs("app.agent_manager", level="ERROR"):
             child = (await self.spawn("违规调用"))["agent_id"]
@@ -296,6 +325,67 @@ class Runtime(Fixture, unittest.IsolatedAsyncioTestCase):
         self.path.unlink()
         await plugins.refresh_tools({self.path})
         self.assertIsNone(plugins.get("agent", "explorer"))
+
+    async def test_stop_during_tool(self):
+        """验证停止时等待已开始的同步工具完成，跳过后续工具，并保持落库与推送一致。"""
+        from app.main import interrupt_agent, stream_turn
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        executed = []
+
+        async def model(*args, **kwargs):
+            yield llm.LLMChunk(text="部分回答")
+            yield llm.LLMChunk(
+                finish="tool_calls",
+                tool_calls=[
+                    llm.ToolCall(key, "text_stats", {"text": key})
+                    for key in ("a", "b")
+                ],
+            )
+
+        async def tool(name, arguments, **kwargs):
+            executed.append(arguments["text"])
+            entered.set()
+            await release.wait()
+            return "已完成"
+
+        log = SessionLog("chat")
+        await log.append("user_message", content="开始")
+
+        async def collect():
+            return [
+                json.loads(frame[6:])
+                async for frame in stream_turn(log, self.m, None, None)
+            ]
+
+        with patch.object(llm, "stream_completion", model), patch.object(loop.tools, "execute", tool):
+            async with asyncio.timeout(5):
+                reader = asyncio.create_task(collect())
+                try:
+                    await entered.wait()
+                    with self.assertRaises(HTTPException) as mismatch:
+                        await interrupt_agent("chat", "main", "旧轮次")
+                    self.assertEqual(mismatch.exception.status_code, 409)
+                    self.assertFalse(self.m.stopping)
+
+                    first = await interrupt_agent("chat", "main", self.m.run_id)
+                    second = await interrupt_agent("chat", "main", self.m.run_id)
+                    self.assertEqual((first.status_code, second.status_code), (204, 204))
+                    self.assertTrue(self.m.stopping)
+                finally:
+                    release.set()
+                frames = await reader
+
+        self.assertEqual(executed, ["a"])
+        events = await store.load_events("chat")
+        self.assertEqual(frames, [event.model_dump() for event in events[1:]])
+        results = [event["payload"] for event in frames if event["type"] == "tool_result"]
+        self.assertEqual(results[0]["output"], "已完成")
+        self.assertEqual(results[1]["status"], "interrupted")
+        self.assertTrue(results[1]["failed"])
+        self.assertEqual(frames[-1]["type"], "agent_end")
+        self.assertEqual(frames[-1]["payload"], {"status": "interrupted", "reason": "user"})
 
 
 class Api(Fixture, unittest.TestCase):
@@ -417,6 +507,269 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mock.await_count, 1)
             self.assertNotIn("reasoning_content", mock.await_args.kwargs["messages"][0])
             self.assertNotIn("reasoning_content", messages[0])
+
+
+class ChatInterrupt(Fixture, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.configure()
+        await store.init_db()
+        await plugins.refresh_tools()
+        self.enterContext(patch.object(app.state, "plugin_gate", plugins.Gate(), create=True))
+        await store.create_session(1, "chat")
+        self.client = await self.enterAsyncContext(httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://test",
+        ))
+
+    @asynccontextmanager
+    async def stream(self, content: str):
+        incoming: asyncio.Queue[dict] = asyncio.Queue()
+        outgoing: asyncio.Queue[dict] = asyncio.Queue()
+        incoming.put_nowait({
+            "type": "http.request",
+            "body": json.dumps({"session_id": "chat", "content": content}).encode(),
+        })
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/chat",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        chat_task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+
+        async def until(kind: str, **payload):
+            async with asyncio.timeout(5):
+                while True:
+                    frame = await outgoing.get()
+                    if frame["type"] == "http.response.start":
+                        self.assertEqual(frame["status"], 200)
+                    if frame["type"] != "http.response.body":
+                        continue
+                    self.assertTrue(frame["body"], f"聊天流提前结束，缺少事件：{kind}")
+                    event = json.loads(frame["body"].removeprefix(b"data: "))
+                    if event["type"] == kind and all(
+                        event["payload"].get(key) == value for key, value in payload.items()
+                    ):
+                        return event["payload"]
+
+        try:
+            yield until
+        finally:
+            incoming.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(chat_task, timeout=5)
+
+    async def post_interrupt(self, agent_id: str, run_id: str):
+        return await self.client.post(f"/api/sessions/chat/agents/{agent_id}/runs/{run_id}/interrupt")
+
+    async def test_stop_removes_queued_tool_before_slot_is_free(self):
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        self.addCleanup(setattr, limiter, "total_tokens", limiter.total_tokens)
+        limiter.total_tokens = 1
+        tool = plugins.get("tool", "text_stats").payload
+        with patch.object(tool, "run", return_value="意外执行") as run:
+            async with self.stream("普通调用") as read:
+                async with limiter:
+                    run_id = (await read("agent_start"))["run_id"]
+                    await read("tool_call", call_id="a")
+                    async with asyncio.timeout(5):
+                        while not limiter.statistics().tasks_waiting:
+                            await asyncio.sleep(0.01)
+                    self.assertEqual((await self.post_interrupt("main", run_id)).status_code, 204)
+                    await read("tool_result", call_id="a", status="interrupted")
+                    await read("agent_end", status="interrupted", reason="user")
+                    await read("done")
+                    self.assertEqual(limiter.statistics().tasks_waiting, 0)
+            run.assert_not_called()
+
+    async def test_close_error_preserves_stop_but_fails_normal_completion(self):
+        started = asyncio.Event()
+
+        class Upstream:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if started.is_set():
+                    raise StopAsyncIteration
+                started.set()
+                await asyncio.Event().wait()
+
+            async def close(self):
+                raise OSError("模拟关闭失败")
+
+        with (
+            patch.object(llm, "stream_completion", real_stream),
+            patch.object(llm.client.chat.completions, "create", AsyncMock(return_value=Upstream())),
+        ):
+            async with self.stream("停止生成") as read:
+                run_id = (await read("agent_start"))["run_id"]
+                await asyncio.wait_for(started.wait(), timeout=5)
+                with self.assertLogs("app.llm", level="WARNING"):
+                    self.assertEqual((await self.post_interrupt("main", run_id)).status_code, 204)
+                    await read("agent_end", status="interrupted", reason="user")
+                await read("done")
+            self.assertNotIn("error", [event.type for event in await store.load_events("chat")])
+            with self.assertRaises(OSError):
+                async for _ in real_stream([]):
+                    pass
+
+    async def test_interrupt_preserves_text_cancels_children_and_allows_followup(self):
+        children_running: set[str] = set()
+        children_stopped: set[str] = set()
+        both_running = asyncio.Event()
+        followup_can_finish = asyncio.Event()
+        received_followup: list[dict] = []
+
+        async def fake_model(messages, schemas, **_):
+            last = messages[-1]
+            if not any(schema["function"]["name"] == "spawn_agent" for schema in schemas):
+                task = last["content"]
+                children_running.add(task)
+                if len(children_running) == 2:
+                    both_running.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    children_stopped.add(task)
+                return
+
+            if last["content"] == "继续":
+                received_followup.extend(messages)
+                await followup_can_finish.wait()
+                yield llm.LLMChunk(text="可以继续", finish="stop")
+                return
+
+            if last["role"] == "user":
+                yield llm.LLMChunk(text="已输出的文字")
+                yield llm.LLMChunk(finish="tool_calls", tool_calls=[
+                    llm.ToolCall(task, "spawn_agent", {"role": "explorer", "task": task})
+                    for task in ("甲", "乙")
+                ])
+                return
+
+            child_id = json.loads(last["content"])["agent_id"]
+            yield llm.LLMChunk(finish="tool_calls", tool_calls=[
+                llm.ToolCall("wait", "wait_agent", {"agent_id": child_id}),
+            ])
+
+        with patch.object(llm, "stream_completion", fake_model):
+            async with self.stream("启动") as read:
+                run = (await read("agent_start"))["run_id"]
+                await read("tool_call", call_id="wait")
+                await asyncio.wait_for(both_running.wait(), timeout=5)
+
+                self.assertEqual((await self.post_interrupt("main", run)).status_code, 204)
+
+                result = await read("tool_result", call_id="wait")
+                self.assertEqual(result["status"], "interrupted")
+                await read("agent_end", status="interrupted", reason="user")
+                await read("done")
+
+            self.assertEqual(children_stopped, {"甲", "乙"})
+            events = await store.load_events("chat")
+            self.assertIn("已输出的文字", [e.payload.get("content") for e in events])
+            self.assertEqual(
+                [e.payload["status"] for e in events if e.type == "subagent_end"],
+                ["interrupted", "interrupted"],
+            )
+            self.assertEqual(sum(e.type == "agent_end" for e in events), 1)
+
+            async with self.stream("继续") as read:
+                next_run = (await read("agent_start"))["run_id"]
+                self.assertNotEqual(run, next_run)
+                # 旧轮次 run_id 必须被拒绝，不能误停新一轮。
+                self.assertEqual((await self.post_interrupt("main", run)).status_code, 409)
+                followup_can_finish.set()
+
+                await read("text_delta", content="可以继续")
+                self.assertNotIn("status", await read("agent_end"))
+                await read("done")
+
+            calls = [
+                call["id"]
+                for message in received_followup
+                for call in message.get("tool_calls", [])
+            ]
+            results = [
+                message["tool_call_id"]
+                for message in received_followup
+                if message["role"] == "tool"
+            ]
+            self.assertEqual(calls, results)
+
+    async def test_interrupt_child_via_unified_endpoint(self):
+        child_started = asyncio.Event()
+
+        async def fake_model(messages, schemas, **_):
+            last = messages[-1]
+            if not any(schema["function"]["name"] == "spawn_agent" for schema in schemas):
+                child_started.set()
+                await asyncio.Event().wait()
+                return
+            if last["role"] == "user":
+                yield llm.LLMChunk(finish="tool_calls", tool_calls=[
+                    llm.ToolCall("spawn", "spawn_agent", {"role": "explorer", "task": "阻塞"}),
+                ])
+                return
+            if last["tool_call_id"] == "spawn":
+                child_id = json.loads(last["content"])["agent_id"]
+                yield llm.LLMChunk(finish="tool_calls", tool_calls=[
+                    llm.ToolCall("wait", "wait_agent", {"agent_id": child_id}),
+                ])
+                return
+            yield llm.LLMChunk(text="主任务继续完成", finish="stop")
+
+        with patch.object(llm, "stream_completion", fake_model):
+            async with self.stream("单停子任务") as read:
+                spawned = json.loads((await read("tool_result", call_id="spawn"))["output"])
+                await asyncio.wait_for(child_started.wait(), timeout=5)
+                resp = await self.post_interrupt(spawned["agent_id"], spawned["run_id"])
+                self.assertEqual(resp.status_code, 204)
+
+                await read("subagent_end", agent_id=spawned["agent_id"], status="interrupted")
+                await read("text_delta", content="主任务继续完成")
+                self.assertNotIn("status", await read("agent_end"))
+                await read("done")
+
+    async def test_disconnect_finishes_interrupted_turn_and_closes_upstream(self):
+        upstream_closed = asyncio.Event()
+
+        class Upstream:
+            def __init__(self):
+                self.first = True
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self.first:
+                    await asyncio.Event().wait()
+                self.first = False
+                delta = SimpleNamespace(content="已保存的回答", tool_calls=[])
+                return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+
+            async def close(self):
+                upstream_closed.set()
+
+        async def create(**_):
+            return Upstream()
+
+        with (
+            patch.object(llm, "stream_completion", real_stream),
+            patch.object(llm.client.chat.completions, "create", create),
+        ):
+            async with self.stream("测试断连") as read:
+                await read("text_delta", content="已保存的回答")
+
+        self.assertTrue(upstream_closed.is_set())
+        events = await store.load_events("chat")
+        self.assertEqual(events[-1].payload, {"status": "interrupted", "reason": "disconnect"})
+        self.assertEqual(to_llm_messages(events)[-1]["content"], "已保存的回答")
 
 
 if __name__ == "__main__":

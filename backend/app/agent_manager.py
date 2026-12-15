@@ -57,12 +57,15 @@ def available_roles() -> dict[str, plugins.Entry]:
 
 
 class AgentManager:
-    """仅管理本主会话的直接子智能体，不接受模型提供的父会话编号。"""
+    """管理当前轮主任务和直接子任务，不接受模型提供的父会话编号。"""
 
     def __init__(
         self, parent: str, limit: int = 4, timeout: float = SUBAGENT_TIMEOUT_SECONDS, *,
         temporary_agents: tuple[TemporaryAgent, ...] = (),
     ):
+        self.run_id = uuid4().hex
+        self.main_task: asyncio.Task[None] | None = None
+        self.stopping = False
         self.parent = parent
         self.limit = limit
         self.timeout = timeout
@@ -134,8 +137,8 @@ class AgentManager:
                 job = self.jobs.get(args.agent_id)
                 if job is None:
                     raise ValueError("本轮没有这个任务")
-                if name == "interrupt_agent" and not job.done():
-                    job.cancel()
+                if name == "interrupt_agent" and args.agent_id in self.run_ids:
+                    self.interrupt(args.agent_id, self.run_ids[args.agent_id])
                 await asyncio.wait([job])
                 result = {"agent_id": args.agent_id}
                 if job.cancelled():
@@ -167,12 +170,33 @@ class AgentManager:
         return {"agent_id": child, "role": role, "status": "started", "mode": mode or "resume",
                 "run_id": self.run_ids[child]}
 
-    def interrupt(self, child: str, run_id: str) -> bool:
-        """只允许中断本轮对应的运行实例，防止旧按钮误停追加任务。"""
-        job = self.jobs.get(child)
-        if not job or job.done() or self.run_ids.get(child) != run_id:
+    def interrupt(self, agent_id: str, run_id: str) -> bool:
+        """中断主智能体或指定子智能体的当前运行实例。"""
+        if agent_id == "main":
+            task = self.main_task
+            current_run_id = self.run_id
+        else:
+            task = self.jobs.get(agent_id)
+            current_run_id = self.run_ids.get(agent_id)
+
+        if run_id != current_run_id or task is None or task.done():
             return False
-        return job.cancel()
+        if task.cancelling():
+            return True
+        if not task.cancel():
+            return False
+
+        if agent_id == "main":
+            self.stopping = True
+            self.cancel_children()
+        return True
+
+    def cancel_children(self) -> None:
+        """取消仍在运行的子任务。"""
+        for child in self.run_ids:
+            job = self.jobs[child]
+            if not job.done() and not job.cancelling():
+                job.cancel()
 
     async def _monitored(
         self, log: SessionLog, role: plugins.Entry, message: str, mode: str | None,
@@ -200,6 +224,8 @@ class AgentManager:
             result = await self._run(log, role, message, mode)
             return result
         finally:
+            # 结果已确定，发送结束事件期间仍允许收取结果，但不再接受取消。
+            self.run_ids.pop(child, None)
             await notify("end", {"status": result["status"], "message": result.get("message", "")})
 
     async def _run(
@@ -232,6 +258,8 @@ class AgentManager:
                 if role.name in self.temporary_names:
                     self.temporary_history[log.session_id] = (role.name, log.events)
                 else:
+                    # 提交子会话后无法撤销，先关闭本轮的中断入口。
+                    self.run_ids.pop(log.session_id, None)
                     await store.save_child_turn(
                         self.parent, log.session_id, role.name, role.version,
                         log.events if mode == "fork" else events,
@@ -246,9 +274,7 @@ class AgentManager:
 
     async def close(self) -> None:
         """退出主对话轮次前停止并回收剩余任务。"""
-        for job in self.jobs.values():
-            if not job.done():
-                job.cancel()
+        self.cancel_children()
         await asyncio.gather(*self.jobs.values(), return_exceptions=True)
         self.jobs.clear()
         self.run_ids.clear()

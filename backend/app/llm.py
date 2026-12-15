@@ -4,7 +4,9 @@ stream_completion 负责协议细节：把流里的文本增量和
 tool_call 参数碎片重装成完整对象，交给上层（loop.py）。
 """
 import asyncio
+import inspect
 import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -14,6 +16,7 @@ from openai import APIConnectionError, APIStatusError, AsyncOpenAI, BadRequestEr
 from app import models
 from app.config import API_KEY, BASE_URL
 
+logger = logging.getLogger(__name__)
 client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
 
 
@@ -60,6 +63,14 @@ def context_scope(model: str) -> str:
     return sha256(json.dumps([BASE_URL, model]).encode()).hexdigest()
 
 
+async def _close_stream(stream) -> None:
+    close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+    if close is not None:
+        closed = close()
+        if inspect.isawaitable(closed):
+            await closed
+
+
 async def stream_completion(
     messages: list[dict], tools_schema: list[dict] | None = None, *,
     model: str | None = None, reasoning_effort: str | None = None,
@@ -104,37 +115,47 @@ async def stream_completion(
     pending: dict[int, dict] = {}   # 参数碎片装配台：index -> {id, name, args}
     reasoning: list[str] = []
 
-    async for chunk in stream:
-        if not chunk.choices:
-            continue
-        choice = chunk.choices[0]
-        delta = choice.delta
-        fragment = getattr(delta, "reasoning_content", None)
-        if isinstance(fragment, str):
-            reasoning.append(fragment)
-        if delta.content:
-            yield LLMChunk(text=delta.content)
-        for tc in delta.tool_calls or []:
-            slot = pending.setdefault(tc.index, {"id": "", "name": "", "args": ""})
-            if tc.id:
-                slot["id"] = tc.id
-            if tc.function:
-                if tc.function.name:
-                    slot["name"] += tc.function.name
-                if tc.function.arguments:
-                    slot["args"] += tc.function.arguments
-        if choice.finish_reason:
-            calls = []
-            for s in pending.values():
-                try:
-                    args = json.loads(s["args"] or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                calls.append(ToolCall(id=s["id"], name=s["name"], arguments=args))
-            yield LLMChunk(
-                finish=choice.finish_reason, tool_calls=calls,
-                context_scope=scope, reasoning_content="".join(reasoning) if reasoning and replay else None,
-            )
+    try:
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            delta = choice.delta
+            fragment = getattr(delta, "reasoning_content", None)
+            if isinstance(fragment, str):
+                reasoning.append(fragment)
+            if delta.content:
+                yield LLMChunk(text=delta.content)
+            for tc in delta.tool_calls or []:
+                slot = pending.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function.arguments:
+                        slot["args"] += tc.function.arguments
+            if choice.finish_reason:
+                calls = []
+                for s in pending.values():
+                    try:
+                        args = json.loads(s["args"] or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    calls.append(ToolCall(id=s["id"], name=s["name"], arguments=args))
+                yield LLMChunk(
+                    finish=choice.finish_reason, tool_calls=calls,
+                    context_scope=scope, reasoning_content="".join(reasoning) if reasoning and replay else None,
+                )
+    except BaseException:
+        # 清理失败不能覆盖取消信号或原始的推理异常。
+        try:
+            await _close_stream(stream)
+        except Exception as exc:
+            logger.warning("关闭模型流失败：%s", type(exc).__name__)
+        raise
+    else:
+        await _close_stream(stream)
 
 
 async def summarize_title(content: str, *, model: str | None = None) -> str:

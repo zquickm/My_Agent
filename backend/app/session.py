@@ -2,8 +2,26 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 
+import anyio
+
 from app import store
 from app.events import Event
+
+
+async def finish_on_cancel(work):
+    """取消调用方时，等待已经开始的写入或同步工具完成。"""
+    task = asyncio.create_task(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    continue
+            task.result()
+        raise
 
 
 class SessionLog:
@@ -23,12 +41,13 @@ class SessionLog:
     async def append(self, type_: str, agent: str = "assistant", **payload) -> Event:
         # 并行子任务与主任务共享父会话序号，落库与通知保持同序。
         async with self._lock:
-            return await self._record(type_, agent, payload)
+            return await finish_on_cancel(self._record(type_, agent, payload))
 
     async def _record(self, type_: str, agent: str, payload: dict) -> Event:
         reasoning = payload.pop("reasoning_content", None)
         if type_ == "agent_end":
-            reasoning, self.final_reasoning = self.final_reasoning, None
+            reasoning = None if payload.get("status") == "interrupted" else self.final_reasoning
+            self.final_reasoning = None
         ev = Event(type=type_, agent=agent, payload=payload, seq=self._seq,
                    reasoning_content=reasoning, context_scope=self.context_scope if reasoning is not None else None)
         self._seq += 1
@@ -44,6 +63,25 @@ class SessionLog:
         if self.observer:
             await self.observer(ev)
         return ev
+
+    async def close_pending_calls(self, start: int) -> None:
+        """补齐本轮已记录但尚未返回结果的工具调用。"""
+        pending: dict[str, str] = {}
+        for event in self._events[start:]:
+            if event.type == "tool_call":
+                pending[event.payload["call_id"]] = event.payload["name"]
+            elif event.type == "tool_result":
+                pending.pop(event.payload["call_id"], None)
+
+        for call_id, name in pending.items():
+            await self.append(
+                "tool_result",
+                call_id=call_id,
+                name=name,
+                failed=True,
+                status="interrupted",
+                output="本轮已中断，未取得工具结果。",
+            )
 
     @property
     def events(self) -> list[Event]:

@@ -21,11 +21,23 @@ export interface ProjectInfo {
   path: string
 }
 
+export class ApiError extends Error {
+  status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 async function request(path: string, options?: RequestInit): Promise<Response> {
   const response = await fetch(path, options)
   if (!response.ok) {
     const error = await response.json().catch(() => null) as { detail?: unknown } | null
-    throw new Error(typeof error?.detail === 'string' ? error.detail : `请求失败（${response.status}）`)
+    throw new ApiError(
+      response.status,
+      typeof error?.detail === 'string' ? error.detail : `请求失败（${response.status}）`,
+    )
   }
   return response
 }

@@ -80,6 +80,14 @@ function result(items: Activity[], ev: ChatEvent) {
   const manual = ev.type === 'skill_end'
   const callId = manual ? 'manual' : String(p.call_id)
   const output = String(p.output ?? p.message ?? '')
+  if (p.status === 'interrupted') {
+    const item = items.find(a => a.callId === callId && a.status === 'running')
+    if (item) {
+      item.output = output
+      complete(item, 'interrupted', ev.ts)
+    }
+    return
+  }
   if (!manual && (p.name === 'wait_agent' || p.name === 'interrupt_agent')) {
     const data = object(output)
     const target = items.slice().reverse().find(a => a.kind === 'agent' && a.agentId && a.agentId === data.agent_id)

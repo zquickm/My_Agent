@@ -186,6 +186,7 @@ watch(
               <ActivityLog v-if="part.kind === 'group'" :items="part.items" :session="store.sessionId" />
               <MarkdownRenderer v-else :text="part.text" :streaming="!node.done && index === node.parts.length - 1" />
             </template>
+            <p v-if="node.interrupted" class="interrupted">已中断</p>
             <div v-if="!node.done && node.parts.at(-1)?.kind !== 'text'" class="dots" role="status" aria-label="正在思考"><i></i><i></i><i></i></div>
           </template>
         </div>
@@ -259,7 +260,21 @@ watch(
           <button type="button" class="skills-btn" :disabled="store.busy" title="选择技能（/）"
             :aria-expanded="skillMenuOpen" @mousedown.prevent @click="openSkills"><AppIcon name="book" />技能</button>
           <ModelPicker />
-          <button type="submit" class="send" :disabled="store.busy || !store.currentModel || !input.trim()" aria-label="发送">
+          <span v-if="store.stopping" class="stopping-status" role="status">正在停止…</span>
+          <button
+            v-if="store.activeRunId"
+            type="button"
+            class="send"
+            :disabled="store.stopping"
+            :aria-label="store.stopping ? '正在停止' : '停止生成'"
+            :title="store.stopping ? '正在停止' : '停止生成'"
+            @click="store.stop"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+          <button v-else type="submit" class="send" :disabled="store.busy || !store.currentModel || !input.trim()" aria-label="发送">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7" /></svg>
           </button>
         </div>
@@ -284,6 +299,8 @@ watch(
 .bubble.user { align-self: flex-end; color: #171717; background: #f2f3f5; border-radius: 18px; }
 .bubble.assistant { align-self: stretch; max-width: 100%; min-width: 0; padding: 1px 0 14px; font-size: 15px; line-height: 1.75; }
 .bubble p { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.bubble .interrupted { margin: 8px 0 0; color: #5d687b; font-size: 13px; }
+.stopping-status { color: #5d687b; font-size: 13px; white-space: nowrap; }
 .message-skill { color: #98410f; font-weight: 600; overflow-wrap: anywhere; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 

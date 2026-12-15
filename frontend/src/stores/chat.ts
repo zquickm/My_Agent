@@ -4,8 +4,9 @@ import { fetchModels, type ModelCatalog } from '../api/chat'
 import { defineStore } from 'pinia'
 import { finishParts, foldPart, type Part } from './activity'
 import {
-  createSession, deleteSession, fetchProjects, fetchSessions, loadHistory, pickProject,
-  setSessionPinned, streamChat, type ChatEvent, type ProjectInfo, type SessionInfo,
+  ApiError, createSession, deleteSession, fetchProjects, fetchSessions, interruptAgent,
+  loadHistory, pickProject, setSessionPinned, streamChat,
+  type ChatEvent, type ProjectInfo, type SessionInfo,
 } from '../api/chat'
 
 export interface ChatNode {
@@ -18,11 +19,14 @@ export interface ChatNode {
   lastSeq: number
   lastTime: number
   failed?: boolean
+  interrupted?: boolean
 }
 
 export const useChatStore = defineStore('chat', () => {
   const nodes = ref<ChatNode[]>([])
   const busy = ref(false)
+  const activeRunId = ref<string>()
+  const stopping = ref(false)
   const error = ref('')
   const sessionId = ref(localStorage.getItem('my_agent_session') ?? '')
   const projectId = ref(Number(localStorage.getItem('my_agent_project')) || 1)
@@ -91,7 +95,14 @@ export const useChatStore = defineStore('chat', () => {
         nodes.value.push({ seq: ev.seq, role: 'assistant', text: '', done: false,
           parts: [], lastSeq: ev.seq, lastTime: ev.ts })
         break
-      case 'agent_end':
+      case 'agent_end': {
+        const node = nodes.value.at(-1)
+        if (node?.role === 'assistant' && !node.done && ev.payload.status === 'interrupted') {
+          node.interrupted = true
+        }
+        finish(ev.ts)
+        break
+      }
       case 'done':
         finish(ev.ts)
         break
@@ -234,22 +245,50 @@ export const useChatStore = defineStore('chat', () => {
       if (!sessions.value.some(item => item.session_id === sessionId.value)) {
         await openNewSession()
       }
+      const id = sessionId.value
       try {
         const { model, reasoning_effort } = choice.value
-        await streamChat(sessionId.value, content, ev => {
-          if (ev.type === 'agent_start') localStorage.removeItem(draftKey(sessionId.value))
+        await streamChat(id, content, ev => {
+          if (ev.type === 'agent_start') {
+            if (typeof ev.payload.run_id === 'string') activeRunId.value = ev.payload.run_id
+            localStorage.removeItem(draftKey(id))
+          } else if (ev.type === 'agent_end') {
+            activeRunId.value = undefined
+            stopping.value = false
+          }
           fold(ev)
         }, model, reasoning_effort, skill)
       } finally {
+        activeRunId.value = undefined
+        stopping.value = false
         finish()
         sessions.value = await fetchSessions().catch(() => sessions.value)
       }
     })
   }
 
+  async function stop() {
+    const runId = activeRunId.value
+    if (!runId || stopping.value) return
+    stopping.value = true
+    error.value = ''
+    try {
+      await interruptAgent(sessionId.value, 'main', runId)
+    } catch (e) {
+      // 任务刚自然结束时后端会返回 409，等待流尾的 agent_end 收尾即可。
+      if (e instanceof ApiError && e.status === 409) return
+      if (activeRunId.value === runId) {
+        stopping.value = false
+        error.value = '停止请求失败：' + (e instanceof Error ? e.message : String(e))
+      }
+    }
+  }
+
   return {
     catalog, choice, currentModel, choose,
-    nodes, busy, error, sessionId, sessions, projects, projectId, projectSessions,
-    expandedProjects, init, addProject, toggleProject, switchSession, newSession, togglePinned, removeSession, send,
+    nodes, busy, activeRunId, stopping, error,
+    sessionId, sessions, projects, projectId, projectSessions,
+    expandedProjects, init, addProject, toggleProject, switchSession, newSession, togglePinned, removeSession,
+    send, stop,
   }
 })

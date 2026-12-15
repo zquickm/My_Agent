@@ -249,17 +249,24 @@ async def list_agents():
 
 
 @app.post("/api/sessions/{session_id}/agents/{agent_id}/runs/{run_id}/interrupt", status_code=204)
-async def interrupt_child(session_id: str, agent_id: str, run_id: str):
-    """网页只中断指定的子任务，不占用主聊天的会话锁。"""
+async def interrupt_agent(session_id: str, agent_id: str, run_id: str):
+    """中断指定会话中的主任务或子任务。"""
     manager = _managers.get(session_id)
     if manager is None or not manager.interrupt(agent_id, run_id):
-        raise HTTPException(409, "子任务已结束或不属于该会话")
+        raise HTTPException(409, "任务已结束或运行编号不匹配")
     return Response(status_code=204)
 
 
-async def stream_turn(log: SessionLog, instructions: str, manager: AgentManager):
-    """推理和发送分开进行，主模型等待工具时仍然推送并行任务的进度。"""
+async def stream_turn(
+    log: SessionLog,
+    manager: AgentManager,
+    skill_name: str | None,
+    skill: plugins.Entry | None,
+):
+    """执行主任务并通过队列发送实时事件。"""
     frames: asyncio.Queue[str | None] = asyncio.Queue(maxsize=128)
+    closing = False
+    start = log.size
 
     async def publish(event: Event):
         await frames.put(sse(event))
@@ -267,15 +274,72 @@ async def stream_turn(log: SessionLog, instructions: str, manager: AgentManager)
     async def report(event: Event):
         await log.append(event.type, agent=event.agent, **event.payload)
 
-    closing = False
-
     async def drive():
+        spec = manager.parent_spec
+        default = plugins.get("agent", "default")
+        manager.main_task = asyncio.current_task()
+        reason = None
+        failure = None
         try:
-            async with aclosing(run_turn(
-                log, instructions, spec=manager.parent_spec, manager=manager,
-            )) as events:
-                async for _ in events:
-                    pass
+            try:
+                await log.append(
+                    "agent_start",
+                    role="default",
+                    version=default.version if default else None,
+                    model=spec.model,
+                    reasoning_effort=spec.reasoning_effort,
+                    run_id=manager.run_id,
+                )
+                if closing:
+                    raise asyncio.CancelledError
+
+                instructions = ""
+                if skill_name is not None:
+                    await log.append(
+                        "skill_start",
+                        name=skill_name,
+                        version=skill.version if skill else None,
+                        description=skill.description if skill else "",
+                    )
+                    try:
+                        if skill is None:
+                            raise llm.TurnError(f"未知技能：{skill_name}")
+                        instructions = await plugins.read_skill_body(skill)
+                    except Exception as exc:
+                        await log.append(
+                            "skill_end", name=skill_name, failed=True, message=str(exc),
+                        )
+                        raise
+                    await log.append("skill_end", name=skill.name, failed=False)
+
+                token = project_root.set(await store.project_for_session(log.session_id))
+                try:
+                    async with aclosing(run_turn(
+                        log, instructions, spec=spec, manager=manager,
+                    )) as events:
+                        async for _ in events:
+                            pass
+                finally:
+                    project_root.reset(token)
+            except asyncio.CancelledError:
+                if not manager.stopping and not closing:
+                    raise
+                reason = "user" if manager.stopping else "disconnect"
+            except Exception as exc:
+                failure = llm.error_message(exc)
+            finally:
+                # 推理结束即关闭本轮取消入口，再回收子任务。
+                manager.main_task = None
+                await manager.close()
+
+            if reason or failure:
+                await log.close_pending_calls(start)
+            if failure:
+                await log.append("error", message=failure)
+            if reason:
+                await log.append("agent_end", status="interrupted", reason=reason)
+            else:
+                await log.append("agent_end")
         finally:
             if not closing:
                 await frames.put(None)
@@ -290,12 +354,17 @@ async def stream_turn(log: SessionLog, instructions: str, manager: AgentManager)
         await task
     finally:
         with anyio.CancelScope(shield=True):
-            _managers.pop(log.session_id, None)
-            manager.observer = None
-            log.observer = None
             closing = True
-            task.cancel()
+            _managers.pop(log.session_id, None)
+            log.observer = None
+            if manager.main_task is not None and not task.cancelling():
+                manager.cancel_children()
+                task.cancel()
+            # 客户端断连后释放队列空间，避免写入任务阻塞。
+            while not frames.empty():
+                frames.get_nowait()
             await asyncio.gather(task, return_exceptions=True)
+            manager.observer = None
 
 
 @app.post("/api/chat")
@@ -343,43 +412,18 @@ async def chat(req: ChatRequest, request: Request):
         title_task = (
             asyncio.create_task(llm.summarize_title(task_text, model=spec.model)) if first_message else None
         )
-        default = plugins.get("agent", "default")
         try:
-            yield await emit("agent_start", role="default", version=default.version if default else None,
-                             model=spec.model, reasoning_effort=spec.reasoning_effort)
-            try:
-                instructions = ""
-                if skill_name is not None:
-                    yield await emit("skill_start", name=skill_name, version=skill.version if skill else None,
-                                     description=skill.description if skill else "")
-                    try:
-                        if skill is None:
-                            raise llm.TurnError(f"未知技能：{skill_name}")
-                        instructions = await plugins.read_skill_body(skill)
-                    except Exception as exc:
-                        yield await emit("skill_end", name=skill_name, failed=True, message=str(exc))
-                        raise
-                    yield await emit("skill_end", name=skill.name, failed=False)
+            async with aclosing(stream_turn(log, manager, skill_name, skill)) as frames:
+                async for frame in frames:
+                    yield frame
 
-                token = project_root.set(await store.project_for_session(req.session_id))
-                try:
-                    async with aclosing(stream_turn(log, instructions, manager)) as frames:
-                        async for frame in frames:
-                            yield frame
-                finally:
-                    project_root.reset(token)
-            except Exception as exc:
-                yield await emit("error", message=llm.error_message(exc))
-
-            yield await emit("agent_end")
-            if title_task is not None and (title := await title_task):
+            if title_task is not None and not manager.stopping and (title := await title_task):
                 await store.set_title(req.session_id, title)
             yield await emit("done")
         finally:
-            with anyio.CancelScope(shield=True):
-                await manager.close()
             if title_task is not None and not title_task.done():
-                title_task.cancel()
-                await asyncio.gather(title_task, return_exceptions=True)
+                with anyio.CancelScope(shield=True):
+                    title_task.cancel()
+                    await asyncio.gather(title_task, return_exceptions=True)
 
     return ChatStream(stream(), request.app.state.plugin_gate, req.session_id)

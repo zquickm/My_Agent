@@ -2,13 +2,16 @@
 
 import json
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from uuid import uuid4
+
+import anyio
 
 from app import llm, plugins, tools
 from app.agent_manager import CONTROLS, MAX_REPORT_CHARS, AgentManager
 from app.agents import DEFAULT_PROMPT, AgentSpec
 from app.events import sse
-from app.session import SessionLog, to_llm_messages
+from app.session import SessionLog, finish_on_cancel, to_llm_messages
 
 LOAD_SKILL = "load_skill"
 # 每次模型回复中的多次工具调用计为一轮，None 表示不限制轮数。
@@ -100,6 +103,17 @@ async def _run_tool_batch(
             **({"source": "runtime"} if automatic else {}),
         ))
 
+    async def execute_tool(call: llm.ToolCall) -> str:
+        """执行普通工具，并在退出前保存真实执行结果。"""
+        # 外层已经占用默认线程名额，避免进入工作线程时重复申请。
+        output = await tools.execute(
+            call.name, call.arguments, allowed=allowed, limiter=anyio.CapacityLimiter(1),
+        )
+        failed = output.startswith(("权限拒绝", "未知工具", "工具执行出错"))
+        return sse(await log.append(
+            "tool_result", call_id=call.id, name=call.name, output=output, failed=failed,
+        ))
+
     loading_skill = bool(skills) and any(call.name == LOAD_SKILL for call in calls)
     for call in calls:
         failed = False
@@ -124,8 +138,11 @@ async def _run_tool_batch(
             output = await manager.call(call.name, call.arguments, snapshot=snapshot) if manager else "本轮禁止委派"
             failed = not manager or json.loads(output).get("status") in {"error", "timeout"}
         else:
-            output = await tools.execute(call.name, call.arguments, allowed=allowed)
-            failed = output.startswith(("权限拒绝", "未知工具", "工具执行出错"))
+            # 排队时允许取消，取得执行名额后等待工具和结果写入完成。
+            async with anyio.to_thread.current_default_thread_limiter():
+                frame = await finish_on_cancel(execute_tool(call))
+            yield frame
+            continue
 
         yield sse(await log.append(
             "tool_result", call_id=call.id, name=call.name, output=output, failed=failed,
@@ -184,17 +201,19 @@ async def run_turn(
         calls: list[llm.ToolCall] = []
         # 子任务未收齐时暂存本次输出，避免把未经汇总的草稿流给用户。
         deferred: list[str] = []
-        async for chunk in llm.stream_completion(messages, schemas, model=spec.model,
-                                                 reasoning_effort=spec.reasoning_effort):
-            if chunk.text:
-                if manager and manager.pending:
-                    deferred.append(chunk.text)
-                else:
-                    yield sse(await log.append("text_delta", content=chunk.text))
-            if chunk.finish:
-                finish, calls = chunk.finish, chunk.tool_calls
-                log.context_scope = chunk.context_scope
-                reasoning = chunk.reasoning_content
+        async with aclosing(llm.stream_completion(
+            messages, schemas, model=spec.model, reasoning_effort=spec.reasoning_effort,
+        )) as chunks:
+            async for chunk in chunks:
+                if chunk.text:
+                    if manager and manager.pending:
+                        deferred.append(chunk.text)
+                    else:
+                        yield sse(await log.append("text_delta", content=chunk.text))
+                if chunk.finish:
+                    finish, calls = chunk.finish, chunk.tool_calls
+                    log.context_scope = chunk.context_scope
+                    reasoning = chunk.reasoning_content
 
         if log.child and calls and any(call.name not in allowed for call in calls):
             raise llm.TurnError("子智能体请求了未授权的工具")

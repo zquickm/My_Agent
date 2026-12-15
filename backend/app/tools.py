@@ -49,7 +49,10 @@ def openai_schemas() -> list[dict]:
     ]
 
 
-async def execute(name: str, arguments: dict, allowed: set[str] | None = None) -> str:
+async def execute(
+    name: str, arguments: dict, allowed: set[str] | None = None, *,
+    limiter: anyio.CapacityLimiter | None = None,
+) -> str:
     """检查权限与参数，等待同步工具执行结束，并限制返回文本长度。"""
     if allowed is not None and name not in allowed:
         return f"权限拒绝：当前 agent 无权使用工具 {name}"
@@ -64,7 +67,7 @@ async def execute(name: str, arguments: dict, allowed: set[str] | None = None) -
     try:
         args = module.Args.model_validate(arguments)
         result = await anyio.to_thread.run_sync(
-            module.run, args, abandon_on_cancel=False
+            module.run, args, abandon_on_cancel=False, limiter=limiter,
         )
         output = str(result)
 

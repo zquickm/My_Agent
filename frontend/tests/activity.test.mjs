@@ -78,3 +78,18 @@ test('手动技能和旧版委派历史都能回放', () => {
   assert.equal(parts[0].items[0].status, 'completed')
   assert.equal(parts[0].items[1].output, '原结果')
 })
+
+test('中断补齐的工具结果标记为已中断并保留已完成工具', () => {
+  const { parts, push } = timeline()
+  push('tool_call', { name: 'read_file', call_id: 'a', arguments: { path: 'a.txt' } })
+  push('tool_call', { name: 'search_file', call_id: 'b', arguments: { query: 'x' } })
+  push('tool_result', { call_id: 'a', name: 'read_file', output: '已完成', failed: false })
+  push('tool_result', {
+    call_id: 'b', name: 'search_file', output: '本轮已中断，未取得工具结果。', failed: true, status: 'interrupted',
+  })
+  const [first, second] = parts[0].items
+  assert.equal(first.status, 'completed')
+  assert.equal(first.output, '已完成')
+  assert.equal(second.status, 'interrupted')
+  assert.equal(second.output, '本轮已中断，未取得工具结果。')
+})
