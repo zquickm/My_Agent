@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import { useChatStore } from '../stores/chat'
+import ContextIndicator from '../components/ContextIndicator.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import MarkdownRenderer from '../components/MarkdownRenderer.vue'
 import AppIcon from '../components/AppIcon.vue'
@@ -260,6 +261,7 @@ watch(
           <button type="button" class="skills-btn" :disabled="store.busy" title="选择技能（/）"
             :aria-expanded="skillMenuOpen" @mousedown.prevent @click="openSkills"><AppIcon name="book" />技能</button>
           <ModelPicker />
+          <ContextIndicator />
           <span v-if="store.stopping" class="stopping-status" role="status">正在停止…</span>
           <button
             v-if="store.activeRunId"

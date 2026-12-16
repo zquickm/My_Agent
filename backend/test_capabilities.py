@@ -10,10 +10,11 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from test_subagents import Fixture
-from app import llm, plugins, store, tools, workspace
+from app import llm, loop, plugins, store, tools, workspace
 from app.agent_manager import AgentManager
 from app.agents import AgentSpec, TemporaryAgent
-from app.main import app
+from app.main import app, stream_turn
+from app.session import SessionLog
 
 
 class Capabilities(Fixture, unittest.IsolatedAsyncioTestCase):
@@ -27,6 +28,32 @@ class Capabilities(Fixture, unittest.IsolatedAsyncioTestCase):
         (self.base / "main.py").write_text("第一行\nprint(123)\n", encoding="utf-8")
         token = workspace.project_root.set(self.base)
         self.addCleanup(workspace.project_root.reset, token)
+
+    async def test_interrupt_explicit_skill(self):
+        entered = asyncio.Event()
+
+        async def load(entry):
+            entered.set()
+            await asyncio.Event().wait()
+
+        manager = AgentManager("chat")
+        log = SessionLog("chat")
+        await log.append("user_message", content="概括")
+
+        async def collect():
+            return [json.loads(frame[6:]) async for frame in stream_turn(log, manager, "text-summary")]
+
+        with patch.object(plugins, "read_skill_body", load), patch.object(llm, "stream_completion") as model:
+            async with asyncio.timeout(5):
+                reader = asyncio.create_task(collect())
+                await entered.wait()
+                self.assertTrue(manager.interrupt("main", manager.run_id))
+                frames = await reader
+            model.assert_not_called()
+        start, end = [e["payload"] for e in frames if e["type"].startswith("skill_")]
+        self.assertEqual(start["call_id"], end["call_id"])
+        self.assertEqual(end["status"], "interrupted")
+        self.assertEqual(frames[-1]["payload"]["status"], "interrupted")
 
     async def test_read_search_and_arithmetic(self):
         names = {t.name for t in plugins.entries("skill")}
@@ -158,6 +185,57 @@ class Delegation(Fixture, unittest.TestCase):
             self.assertEqual(marks[0]["payload"]["name"], "text-summary")
             self.assertTrue(marks[0]["payload"]["version"])
             self.assertNotIn("先调用 text_stats", response.text)
+
+    def test_manual_skill_before_model_and_stable_prefix(self):
+        self.configure()
+        requests = []
+        body = "仅本轮使用的私有技能正文"
+
+        async def simulate(messages, schemas, **kwargs):
+            requests.append((messages, schemas))
+            if len(requests) == 2:
+                call = llm.ToolCall("repeat", "load_skill", {"name": "text-summary"})
+                yield llm.LLMChunk(finish="tool_calls", tool_calls=[call])
+            else:
+                yield llm.LLMChunk(text="已完成", finish="stop")
+
+        with TestClient(app) as client, patch.object(llm, "stream_completion", simulate), \
+                patch.object(plugins, "read_skill_body", return_value=body) as read, \
+                patch.object(loop, "MAX_TOOL_STEPS", 1):
+            sid = client.post("/api/sessions", json={"project_id": 1}).json()["session_id"]
+            for payload in ({"content": "前文"}, {"content": "概括", "skill": "text-summary"},
+                            {"content": "下一轮"}):
+                response = client.post("/api/chat", json={"session_id": sid, **payload})
+                self.assertNotIn('"type":"error"', response.text)
+                self.assertNotIn(body, response.text)
+            history = client.get(f"/api/sessions/{sid}/events").json()
+            self.assertNotIn(body, json.dumps(history, ensure_ascii=False))
+            read.assert_awaited_once()
+
+        self.assertEqual(len(requests), 4)
+        first, manual, retry, following = [messages for messages, _ in requests]
+        self.assertEqual(manual[:len(first)], first)
+        self.assertEqual(manual[-1]["role"], "user")
+        self.assertIn(body, manual[-1]["content"])
+        self.assertNotIn(body, manual[0]["content"])
+        self.assertEqual(retry[:len(manual)], manual)
+        self.assertEqual(retry[-1]["tool_call_id"], "repeat")
+        self.assertEqual(sum(m["content"].count(body) for m in retry), 1)
+        self.assertFalse(any(body in m["content"] for m in following))
+        self.assertTrue(all(schemas == requests[0][1] for _, schemas in requests))
+        self.assertIn("load_skill", {s["function"]["name"] for s in requests[0][1]})
+        starts = [e["payload"] for e in history if e["type"] in {"skill_start", "tool_call"}]
+        self.assertEqual([p["source"] for p in starts], ["user", "model"])
+
+    def test_manual_skill_read_failure_stops_before_model(self):
+        self.configure()
+        with TestClient(app) as client, patch.object(llm, "stream_completion") as model, \
+                patch.object(plugins, "read_skill_body", side_effect=OSError("私有路径")):
+            sid = client.post("/api/sessions", json={"project_id": 1}).json()["session_id"]
+            response = client.post("/api/chat", json={"session_id": sid, "content": "/text-summary abc"})
+            self.assertIn("正文读取失败", response.text)
+            self.assertNotIn("私有路径", response.text)
+            model.assert_not_called()
 
     def test_fork_general_and_temporary_scope(self):
         self.configure()

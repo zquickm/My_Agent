@@ -74,6 +74,7 @@ export async function deleteSession(id: string): Promise<void> {
 export interface ModelInfo {
   id: string
   name: string
+  context_window?: number | null
   reasoning_levels: string[]
   default_effort: string | null
 }

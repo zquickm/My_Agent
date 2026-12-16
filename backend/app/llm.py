@@ -15,6 +15,7 @@ from openai import APIConnectionError, APIStatusError, AsyncOpenAI, BadRequestEr
 
 from app import models
 from app.config import API_KEY, BASE_URL
+from app.token_counter import Usage
 
 logger = logging.getLogger(__name__)
 client = AsyncOpenAI(api_key=API_KEY, base_url=BASE_URL)
@@ -32,12 +33,18 @@ class LLMChunk:
     text: str | None = None
     finish: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: Usage | None = None
+    downgraded: bool = False
     context_scope: str | None = field(default=None, repr=False)
     reasoning_content: str | None = field(default=None, repr=False)
 
 
 class TurnError(RuntimeError):
     """可以安全展示给用户的本轮执行错误。"""
+
+
+class InvalidSummary(TurnError):
+    """摘要缺失、截断或未缩短，可改用独立请求重试。"""
 
 
 def error_message(exc: Exception) -> str:
@@ -71,14 +78,11 @@ async def _close_stream(stream) -> None:
             await closed
 
 
-async def stream_completion(
-    messages: list[dict], tools_schema: list[dict] | None = None, *,
-    model: str | None = None, reasoning_effort: str | None = None,
-) -> AsyncIterator[LLMChunk]:
-    model, effort = models.resolve_model(model, reasoning_effort)
+def prepare_messages(messages: list[dict], tools_schema: list[dict] | None,
+                     model: str, effort: str | None) -> tuple[list[dict], bool]:
+    """计量和发送共用同一套私有字段过滤规则。"""
     config = models.get_model(model)
     scope = context_scope(model)
-    thinking = config.reasoning and config.reasoning.format == "thinking"
     replay = config.replay_reasoning and effort != "off" and bool(tools_schema)
     prepared = []
     has_runtime = False
@@ -95,28 +99,61 @@ async def stream_completion(
                 message["reasoning_content"] = reasoning
         prepared.append(message)
 
-    params = dict(model=model, stream=True, messages=prepared)
+    return prepared, has_runtime
+
+
+def model_options(model: str, effort: str | None, tools_schema: list[dict] | None) -> dict:
+    """主请求和摘要请求共用工具声明、思考开关和强度。"""
+    reasoning = models.get_model(model).reasoning
+    thinking = reasoning and reasoning.format == "thinking"
+    params = {"model": model}
     if tools_schema:
         params["tools"] = tools_schema
     if thinking:
         params["extra_body"] = {"thinking": {"type": "disabled" if effort == "off" else "enabled"}}
     if effort is not None and not (thinking and effort == "off"):
         params["reasoning_effort"] = effort
+    return params
+
+
+async def stream_completion(
+    messages: list[dict], tools_schema: list[dict] | None = None, *,
+    model: str | None = None, reasoning_effort: str | None = None,
+) -> AsyncIterator[LLMChunk]:
+    model, effort = models.resolve_model(model, reasoning_effort)
+    config = models.get_model(model)
+    scope = context_scope(model)
+    thinking = config.reasoning and config.reasoning.format == "thinking"
+    prepared, has_runtime = prepare_messages(messages, tools_schema, model, effort)
+    downgraded = False
+    params = model_options(model, effort, tools_schema)
+    params.update(stream=True, messages=prepared)
+    if config.context:
+        reserved = models.catalog.compaction.reserve(config.context.max_context_window)
+        params["max_tokens"] = min(reserved, config.context.max_output_tokens)
+    if config.stream_usage:
+        params["stream_options"] = {"include_usage": True}
     try:
         stream = await client.chat.completions.create(**params)
     except BadRequestError as exc:
         # 只对自动补收记录引起的协议问题尝试一次降级。
         if not (thinking and has_runtime and "reasoning_content" in str(exc)):
             raise
+        downgraded = True
         params.pop("reasoning_effort", None)
         params["extra_body"] = {"thinking": {"type": "disabled"}}
         params["messages"] = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in prepared]
         stream = await client.chat.completions.create(**params)
+    save_reasoning = config.replay_reasoning and effort != "off" and bool(tools_schema) and not downgraded
     pending: dict[int, dict] = {}   # 参数碎片装配台：index -> {id, name, args}
     reasoning: list[str] = []
 
     try:
         async for chunk in stream:
+            # 兼容用量与结束标记同帧，以及独立的空选项用量帧。
+            usage = Usage.read(getattr(chunk, "usage", None))
+            if usage is not None:
+                yield LLMChunk(usage=usage, downgraded=downgraded)
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
@@ -145,7 +182,7 @@ async def stream_completion(
                     calls.append(ToolCall(id=s["id"], name=s["name"], arguments=args))
                 yield LLMChunk(
                     finish=choice.finish_reason, tool_calls=calls,
-                    context_scope=scope, reasoning_content="".join(reasoning) if reasoning and replay else None,
+                    context_scope=scope, reasoning_content="".join(reasoning) if reasoning and save_reasoning else None,
                 )
     except BaseException:
         # 清理失败不能覆盖取消信号或原始的推理异常。
@@ -156,6 +193,26 @@ async def stream_completion(
         raise
     else:
         await _close_stream(stream)
+
+
+async def summarize_history(messages: list[dict], model: str, limit: int, *,
+                            tools_schema: list[dict], effort: str | None) -> tuple[str, Usage | None]:
+    """工具定义只用于对齐前缀，摘要响应绝不进入工具执行循环。"""
+    params = model_options(model, effort, tools_schema)
+    params.update(messages=messages, stream=False, max_tokens=limit)
+    result = await client.with_options(max_retries=0).chat.completions.create(**params)
+    choice = result.choices[0] if result.choices else None
+    if not choice:
+        raise InvalidSummary("摘要模型未返回结果")
+    if choice.finish_reason == "length":
+        raise InvalidSummary("摘要输出被截断")
+    if choice.finish_reason not in ("stop", "tool_calls", "function_call"):
+        raise TurnError("摘要模型异常结束")
+    # 只读取正文，工具调用、函数调用和思考字段都不进入摘要或执行循环。
+    content = choice.message.content
+    if not isinstance(content, str) or not content.strip():
+        raise InvalidSummary("摘要正文为空")
+    return content.strip(), Usage.read(getattr(result, "usage", None))
 
 
 async def summarize_title(content: str, *, model: str | None = None) -> str:

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app import llm, plugins, store
 from app.agents import DEFAULT_CHILD, DEFAULT_PROMPT, AgentSpec, TemporaryAgent
+from app.compaction import compactions
 from app.config import SUBAGENT_TIMEOUT_SECONDS
 from app.events import Event
 from app.session import SessionLog
@@ -164,6 +165,8 @@ class AgentManager:
         if sum(not job.done() for job in self.jobs.values()) >= self.limit:
             raise ValueError("子任务并发已满，请先等待已有任务")
         log = SessionLog(child, list(history), child=True)
+        log.scope = (self.parent, child)
+        log.temporary = role in self.temporary_names
         self.run_ids[child] = uuid4().hex
         self.jobs[child] = asyncio.create_task(self._monitored(log, self.roles[role], message, mode))
         self.pending.add(child)
@@ -226,6 +229,8 @@ class AgentManager:
         finally:
             # 结果已确定，发送结束事件期间仍允许收取结果，但不再接受取消。
             self.run_ids.pop(child, None)
+            if log.temporary or result["status"] != "completed":
+                await compactions.cancel(*log.scope)
             await notify("end", {"status": result["status"], "message": result.get("message", "")})
 
     async def _run(

@@ -1,6 +1,7 @@
 """保存项目、会话、聊天事件和扩展清单。"""
 import json
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import aiosqlite
@@ -48,6 +49,25 @@ CREATE TABLE IF NOT EXISTS child_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_child_turns ON child_turns(parent_id, child_id, turn_id);
 
+CREATE TABLE IF NOT EXISTS context_summaries (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    parent_summary_id INTEGER,
+    start_seq INTEGER NOT NULL,
+    end_seq INTEGER NOT NULL,
+    history_version TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('ready', 'applied', 'discarded')),
+    created_at REAL NOT NULL,
+    applied_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_summary_scope
+    ON context_summaries(session_id, agent_id, status, id);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -73,15 +93,19 @@ async def init_db() -> None:
 
 def _stored_payload(ev: Event) -> dict:
     """仅在本地存储时附加模型上下文及其来源。"""
-    if ev.reasoning_content is None:
-        return ev.payload
-    return {**ev.payload, "_reasoning_content": ev.reasoning_content, "_context_scope": ev.context_scope}
+    payload = ev.payload.copy()
+    if ev.reasoning_content is not None:
+        payload.update(_reasoning_content=ev.reasoning_content, _context_scope=ev.context_scope)
+    if ev.token_anchor:
+        payload["_token_anchor"] = asdict(ev.token_anchor)
+    return payload
 
 
 def _restore_event(data: dict) -> Event:
     reasoning = data["payload"].pop("_reasoning_content", None)
     scope = data["payload"].pop("_context_scope", None)
-    return Event(**data, reasoning_content=reasoning, context_scope=scope)
+    anchor = data["payload"].pop("_token_anchor", None)
+    return Event(**data, reasoning_content=reasoning, context_scope=scope, token_anchor=anchor)
 
 
 async def save_event(session_id: str, ev: Event) -> None:
@@ -220,10 +244,61 @@ async def set_pinned(session_id: str, pinned: bool) -> bool:
 
 async def delete_session(session_id: str) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM context_summaries WHERE session_id = ?", (session_id,))
         await db.execute("DELETE FROM child_turns WHERE parent_id = ?", (session_id,))
         await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         await db.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
         await db.commit()
+
+
+async def latest_summary(key: tuple[str, str], status: str) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        rows = await db.execute_fetchall(
+            """SELECT * FROM context_summaries WHERE session_id=? AND agent_id=? AND status=?
+               ORDER BY id DESC LIMIT 1""", (*key, status),
+        )
+        return dict(rows[0]) if rows else None
+
+
+async def invalidate_summaries(key: tuple[str, str]) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE context_summaries SET status='discarded' WHERE session_id=? AND agent_id=?", key)
+        await db.commit()
+
+
+async def save_summary(key: tuple[str, str], record: dict) -> int:
+    """只为仍存在的会话保存候选摘要，避免会话删除后残留数据。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """INSERT INTO context_summaries
+               (session_id, agent_id, parent_summary_id, start_seq, end_seq, history_version,
+                summary, model, input_tokens, output_tokens, status, created_at)
+               SELECT id, :agent, :parent_summary_id, :start_seq, :end_seq, :history_version,
+                      :summary, :model, :input_tokens, :output_tokens, 'ready', :created
+               FROM sessions WHERE id=:session""",
+            dict(record, session=key[0], agent=key[1], created=time.time()),
+        )
+        if not cursor.rowcount:
+            raise LookupError("摘要所属会话已删除")
+        await db.commit()
+        return cursor.lastrowid
+
+
+async def finish_summary(key: tuple[str, str], record_id: int, *, apply: bool) -> bool:
+    """比较父检查点后再切换，旧候选不能覆盖已生效的新版本。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """UPDATE context_summaries SET status=?, applied_at=?
+               WHERE session_id=? AND agent_id=? AND id=? AND status='ready'
+               AND (?=0 OR parent_summary_id IS (
+                   SELECT MAX(id) FROM context_summaries
+                   WHERE session_id=? AND agent_id=? AND status='applied'))""",
+            ("applied" if apply else "discarded", time.time() if apply else None,
+             *key, record_id, apply, *key),
+        )
+        await db.commit()
+        return bool(cursor.rowcount)
 
 
 async def save_child_turn(parent: str, child: str, role: str, version: str, events: list[Event]) -> None:

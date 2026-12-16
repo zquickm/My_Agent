@@ -30,13 +30,16 @@ class SessionLog:
     ) -> None:
         self.session_id = session_id
         self.child = child
+        self.scope = (session_id, "main")
+        self.temporary = child
         self.context_scope: str | None = None
+        self.token_anchor = next((ev.token_anchor for ev in reversed(history or []) if ev.token_anchor), None)
         self.final_reasoning: str | None = None
         self.observer: Callable[[Event], Awaitable[None]] | None = None
         self._lock = asyncio.Lock()
         self._seq = history[-1].seq + 1 if history else 1
         # 展示事件单独回放，不进入推理历史，也不复制到新的分支。
-        self._events = [ev for ev in history or [] if not ev.type.startswith("subagent_")]
+        self._events = [ev for ev in history or [] if ev.type != "context_usage" and not ev.type.startswith("subagent_")]
 
     async def append(self, type_: str, agent: str = "assistant", **payload) -> Event:
         # 并行子任务与主任务共享父会话序号，落库与通知保持同序。
@@ -49,6 +52,7 @@ class SessionLog:
             reasoning = None if payload.get("status") == "interrupted" else self.final_reasoning
             self.final_reasoning = None
         ev = Event(type=type_, agent=agent, payload=payload, seq=self._seq,
+                   token_anchor=self.token_anchor if type_ == "agent_end" else None,
                    reasoning_content=reasoning, context_scope=self.context_scope if reasoning is not None else None)
         self._seq += 1
         # 子会话仅在整轮成功后追加，避免中断留下半条回答。
@@ -58,22 +62,32 @@ class SessionLog:
                   and payload.get("temporary")):
             # 临时角色的内部过程只实时显示，主会话仍保留启动、结束与交付结果。
             await store.save_event(self.session_id, ev)
-        if not ev.type.startswith("subagent_"):
+        if ev.type != "context_usage" and not ev.type.startswith("subagent_"):
             self._events.append(ev)
         if self.observer:
             await self.observer(ev)
         return ev
 
     async def close_pending_calls(self, start: int) -> None:
-        """补齐本轮已记录但尚未返回结果的工具调用。"""
-        pending: dict[str, str] = {}
+        """补齐本轮中断的工具调用和显式技能加载。"""
+        pending: dict[str, Event] = {}
         for event in self._events[start:]:
-            if event.type == "tool_call":
-                pending[event.payload["call_id"]] = event.payload["name"]
-            elif event.type == "tool_result":
-                pending.pop(event.payload["call_id"], None)
+            call_id = event.payload.get("call_id")
+            if call_id is None:
+                continue
+            if event.type in {"tool_call", "skill_start"}:
+                pending[call_id] = event
+            elif event.type in {"tool_result", "skill_end"}:
+                pending.pop(call_id, None)
 
-        for call_id, name in pending.items():
+        for call_id, event in pending.items():
+            name = event.payload["name"]
+            if event.type == "skill_start":
+                await self.append(
+                    "skill_end", call_id=call_id, name=name, source="user",
+                    failed=True, status="interrupted", message="本轮已中断，技能未加载完成。",
+                )
+                continue
             await self.append(
                 "tool_result",
                 call_id=call_id,

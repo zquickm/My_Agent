@@ -1,14 +1,38 @@
 default_model: deepseek-flash
+
+# 所有模型共用的压缩策略
+compaction:
+  reserve_ratio: 0.15
+  reserve_min_tokens: 16000
+  precompact_ratio: 0.90
+  keep_ratio: 0.15
+  keep_max_tokens: 32000
+  # 为了保留完整轮次，跨过保护额度的最后一轮最多允许额外占用 20%。
+  keep_overflow_ratio: 0.20
+  summary_max_tokens: 8000
+  summary_model: null
+
 models:
   deepseek-flash:
     name: DeepSeek Flash
+    stream_usage: true
+    context:
+      max_context_window: 1000000
+      context_window: 256000
+      max_output_tokens: 393216
     reasoning:
       levels: ["off", "low", "high", "max"]
       default: high
       format: thinking
     replay_reasoning: true
+
   deepseek-v4-pro:
     name: DeepSeek V4 Pro
+    stream_usage: true
+    context:
+      max_context_window: 1000000
+      context_window: 256000
+      max_output_tokens: 393216
     reasoning:
       levels: ["off", "low", "high", "max"]
       default: high

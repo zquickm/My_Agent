@@ -356,7 +356,7 @@ class Runtime(Fixture, unittest.IsolatedAsyncioTestCase):
         async def collect():
             return [
                 json.loads(frame[6:])
-                async for frame in stream_turn(log, self.m, None, None)
+                async for frame in stream_turn(log, self.m, None)
             ]
 
         with patch.object(llm, "stream_completion", model), patch.object(loop.tools, "execute", tool):

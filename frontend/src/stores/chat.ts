@@ -1,3 +1,4 @@
+import { readUsage, type ContextUsage } from './context'
 import { computed, ref } from 'vue'
 import { resolveSelection, restoreSelection, type Selection } from './models'
 import { fetchModels, type ModelCatalog } from '../api/chat'
@@ -23,6 +24,7 @@ export interface ChatNode {
 }
 
 export const useChatStore = defineStore('chat', () => {
+  const contextUsage = ref<ContextUsage>()
   const nodes = ref<ChatNode[]>([])
   const busy = ref(false)
   const activeRunId = ref<string>()
@@ -73,6 +75,9 @@ export const useChatStore = defineStore('chat', () => {
 
   function fold(ev: ChatEvent) {
     switch (ev.type) {
+      case 'context_usage':
+        contextUsage.value = readUsage(ev.payload)
+        break
       case 'user_message': {
         finish()
         const { content, skill, skill_command } = ev.payload
@@ -124,6 +129,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function resetView() {
+    contextUsage.value = undefined
     nodes.value = []
     error.value = ''
   }
@@ -285,7 +291,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    catalog, choice, currentModel, choose,
+    catalog, choice, currentModel, choose, contextUsage,
     nodes, busy, activeRunId, stopping, error,
     sessionId, sessions, projects, projectId, projectSessions,
     expandedProjects, init, addProject, toggleProject, switchSession, newSession, togglePinned, removeSession,

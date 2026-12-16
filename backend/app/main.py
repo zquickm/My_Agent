@@ -18,6 +18,7 @@ from app import llm, models, plugins, store, tools
 from app.agent_manager import AgentManager, available_roles, default_spec
 from app.agents import AgentSpec, TemporaryAgent
 from app.events import Event, sse
+from app.compaction import compactions
 from app.workspace import project_root
 from app.loop import run_turn
 from app.session import SessionLog
@@ -38,6 +39,7 @@ async def lifespan(app: FastAPI):
             finally:
                 tasks.cancel_scope.cancel()
     finally:
+        await compactions.cancel()
         plugins.close_plugins()
 
 
@@ -191,6 +193,7 @@ async def pin_chat_session(session_id: str, req: PinRequest):
 @app.delete("/api/sessions/{session_id}", status_code=204)
 async def delete_chat_session(session_id: str):
     with claim_session(session_id):
+        await compactions.cancel(session_id)
         await store.delete_session(session_id)
     return Response(status_code=204)
 
@@ -261,7 +264,6 @@ async def stream_turn(
     log: SessionLog,
     manager: AgentManager,
     skill_name: str | None,
-    skill: plugins.Entry | None,
 ):
     """执行主任务并通过队列发送实时事件。"""
     frames: asyncio.Queue[str | None] = asyncio.Queue(maxsize=128)
@@ -293,29 +295,10 @@ async def stream_turn(
                 if closing:
                     raise asyncio.CancelledError
 
-                instructions = ""
-                if skill_name is not None:
-                    await log.append(
-                        "skill_start",
-                        name=skill_name,
-                        version=skill.version if skill else None,
-                        description=skill.description if skill else "",
-                    )
-                    try:
-                        if skill is None:
-                            raise llm.TurnError(f"未知技能：{skill_name}")
-                        instructions = await plugins.read_skill_body(skill)
-                    except Exception as exc:
-                        await log.append(
-                            "skill_end", name=skill_name, failed=True, message=str(exc),
-                        )
-                        raise
-                    await log.append("skill_end", name=skill.name, failed=False)
-
                 token = project_root.set(await store.project_for_session(log.session_id))
                 try:
                     async with aclosing(run_turn(
-                        log, instructions, spec=spec, manager=manager,
+                        log, skill_name=skill_name, spec=spec, manager=manager,
                     )) as events:
                         async for _ in events:
                             pass
@@ -333,6 +316,7 @@ async def stream_turn(
                 await manager.close()
 
             if reason or failure:
+                await compactions.cancel(log.session_id)
                 await log.close_pending_calls(start)
             if failure:
                 await log.append("error", message=failure)
@@ -413,7 +397,7 @@ async def chat(req: ChatRequest, request: Request):
             asyncio.create_task(llm.summarize_title(task_text, model=spec.model)) if first_message else None
         )
         try:
-            async with aclosing(stream_turn(log, manager, skill_name, skill)) as frames:
+            async with aclosing(stream_turn(log, manager, skill_name)) as frames:
                 async for frame in frames:
                     yield frame
 
