@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, nextTick, watch } from 'vue'
-import { useChatStore } from '../stores/chat'
+import { useChatStore, type ChatNode } from '../stores/chat'
 import ContextIndicator from '../components/ContextIndicator.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import MarkdownRenderer from '../components/MarkdownRenderer.vue'
@@ -12,6 +12,30 @@ const store = useChatStore()
 const input = computed({ get: () => store.draft.text, set: text => { store.draft.text = text } })
 const inputEl = ref<HTMLInputElement | null>(null)
 const threadEl = ref<HTMLElement | null>(null)
+const editing = ref<ChatNode>()
+const editText = ref('')
+
+// 编辑草稿独立于底部输入框，取消时不触碰会话记录。
+async function startEdit(node: ChatNode) {
+  editing.value = node
+  editText.value = node.text
+  await nextTick()
+  const field = threadEl.value?.querySelector('textarea')
+  field?.focus()
+  field?.setSelectionRange(field.value.length, field.value.length)
+}
+
+watch(() => [store.sessionId, store.nodes, store.activeRunId], () => {
+  editing.value = undefined
+})
+
+function regenerate(index: number) {
+  const user = store.nodes[index - 1]
+  if (user?.role !== 'user') return
+  if (index < store.nodes.length - 1 &&
+      !window.confirm('重新生成会移除这条回答和之后的对话。已执行的操作不会撤销，工具可能再次运行。继续吗？')) return
+  void store.rewrite(user)
+}
 
 const skills = ref<SkillInfo[]>([])
 const selectedSkill = computed({ get: () => store.draft.skill, set: skill => { store.draft.skill = skill } })
@@ -179,10 +203,22 @@ watch(
 
     <div class="thread" ref="threadEl" @scroll.passive="trackScroll">
       <div v-if="store.nodes.length" :key="store.sessionId" class="thread-inner">
-        <div v-for="node in store.nodes" :key="node.seq" class="bubble" :class="node.role">
-          <p v-if="node.role === 'user'">
-            <span v-if="node.skill" class="message-skill">/{{ node.skill }}</span>{{ node.skill && node.text ? ' ' : '' }}{{ node.text }}
-          </p>
+        <div v-for="(node, i) in store.nodes" :key="node.seq" class="bubble" :class="[node.role, { editing: editing === node }]">
+          <form v-if="editing === node" class="edit-form" @submit.prevent="store.rewrite(node, editText)">
+            <span v-if="node.skill" class="message-skill">/{{ node.skill }}</span>
+            <textarea v-model="editText" aria-label="编辑消息" rows="3" :disabled="store.busy"
+              @keydown.esc.stop="editing = undefined"></textarea>
+            <small>发送后将替换本轮回答，移除后续对话。已执行的操作不会撤销。</small>
+            <div class="edit-actions">
+              <button type="button" :disabled="store.busy" @click="editing = undefined">取消</button>
+              <button type="submit" :disabled="!store.canRewrite || !editText.trim()">发送</button>
+            </div>
+          </form>
+          <template v-else-if="node.role === 'user'">
+            <p><span v-if="node.skill" class="message-skill">/{{ node.skill }}</span>{{ node.skill && node.text ? ' ' : '' }}{{ node.text }}</p>
+            <button v-if="store.canRewrite && !editing" type="button" class="message-action"
+              title="编辑消息" aria-label="编辑消息" @click="startEdit(node)"><AppIcon name="edit" /></button>
+          </template>
           <template v-else>
             <template v-for="(part, index) in node.parts" :key="part.seq">
               <ActivityLog v-if="part.kind === 'group'" :items="part.items" :session="store.sessionId" />
@@ -190,6 +226,9 @@ watch(
               <MarkdownRenderer v-else :text="part.text" :streaming="!store.paused && !node.done && index === node.parts.length - 1" />
             </template>
             <p v-if="node.interrupted" class="interrupted">已中断</p>
+            <button v-if="node.done && store.canRewrite && !editing && store.nodes[i - 1]?.role === 'user'"
+              type="button" class="message-action" title="重新生成（工具可能再次运行）" aria-label="重新生成"
+              @click="regenerate(i)"><AppIcon name="refresh" /></button>
             <div v-if="!store.paused && !node.done && node.parts.at(-1)?.kind !== 'text'" class="dots" role="status" aria-label="正在思考"><i></i><i></i><i></i></div>
           </template>
         </div>
@@ -325,7 +364,22 @@ watch(
 .thread-inner { width: 100%; max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 
 .bubble { max-width: 78%; padding: 10px 14px; border-radius: 14px; line-height: 1.65; font-size: 14px; animation: rise 0.22s ease-out; }
-.bubble.user { align-self: flex-end; color: #171717; background: #f2f3f5; border-radius: 18px; }
+.bubble.user { position: relative; align-self: flex-end; color: #171717; background: #f2f3f5; border-radius: 18px; }
+.message-action { display: grid; place-items: center; width: 30px; height: 30px; border: 0; background: transparent; border-radius: 9px; color: #717a89; cursor: pointer; }
+.message-action .icon { width: 16px; height: 16px; }
+.message-action:hover, .message-action:focus-visible { color: #243754; background: #eef1f6; }
+.user .message-action { position: absolute; right: 100%; top: calc(50% - 15px); }
+.assistant .message-action { margin: 6px 0 -12px -6px; }
+@media (hover: hover) {
+  .bubble:not(:hover):not(:focus-within) .message-action { opacity: 0; }
+}
+.bubble.user.editing { width: min(100%, 640px); max-width: 100%; box-sizing: border-box; background: #f6f7f9; border: 1px solid #dce2ed; padding: 14px; }
+.edit-form textarea { display: block; width: 100%; padding: 0; background: transparent; border: 0; outline: none; resize: vertical; font: inherit; color: inherit; field-sizing: content; min-height: 3lh; max-height: 38dvh; }
+.edit-form small { color: #657086; }
+.edit-actions { margin-top: 10px; display: flex; justify-content: flex-end; gap: 8px; }
+.edit-actions button { border-radius: 18px; background: white; border: 1px solid #dce0e6; padding: 6px 16px; cursor: pointer; font: inherit; }
+.edit-actions button[type="submit"] { background: #326af6; color: white; border-color: transparent; }
+.edit-actions button:disabled { opacity: .5; cursor: default; }
 .bubble.assistant { align-self: stretch; max-width: 100%; min-width: 0; padding: 1px 0 14px; font-size: 15px; line-height: 1.75; }
 .bubble p { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .bubble .interrupted { margin: 8px 0 0; color: #5d687b; font-size: 13px; }

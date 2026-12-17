@@ -7,7 +7,7 @@ import { defineStore } from 'pinia'
 import { finishParts, foldPart, type Part } from './activity'
 import {
   createSession, deleteSession, fetchProjects, fetchSessions, interruptAgent,
-  loadHistory, pickProject, setSessionPinned, submitRun, controlRun, type Control, type RunState,
+  loadHistory, pickProject, setSessionPinned, submitRun, rewriteTurn, controlRun, type Control, type RunState,
   type ChatEvent, type ProjectInfo, type SessionInfo,
 } from '../api/chat'
 
@@ -97,6 +97,12 @@ export const useChatStore = defineStore('chat', () => {
         return
       }
       const id = packet.session
+      if (packet.rewritten) {
+        // 回退后序号会复用，重新装载历史并合并期间到达的新事件。
+        if (id === sessionId.value) void replay(id).catch(showError)
+        void refreshSessions()
+        return
+      }
       if (packet.state) update(id, packet.state)
       if (packet.event) {
         if (packet.event.type === 'user_message') void refreshSessions()
@@ -359,6 +365,19 @@ export const useChatStore = defineStore('chat', () => {
     })
   }
 
+  const canRewrite = computed(() => !busy.value && !disconnected.value && !paused.value &&
+    !activeRunId.value && !current.value?.queue.length)
+
+  async function rewrite(user: ChatNode, content?: string) {
+    const last = nodes.value.slice().reverse().find(node => node.role === 'user')
+    if (!canRewrite.value || !last || user.role !== 'user' || !nodes.value.includes(user)) return
+    const id = sessionId.value
+    await perform(async () => {
+      const state = await rewriteTurn(id, user.seq, last.lastTime, content)
+      update(id, state)
+    })
+  }
+
   function control(action: Control, messageId?: string) {
     const id = sessionId.value
     const owner = current.value?.owner
@@ -406,6 +425,6 @@ export const useChatStore = defineStore('chat', () => {
     nodes, busy, activeRunId, stopping, error,
     sessionId, sessions, projects, projectId, projectSessions,
     expandedProjects, init, addProject, toggleProject, switchSession, newSession, togglePinned, removeSession,
-    send, stop, control, paused, current, states, unread, draft, disconnected,
+    send, rewrite, canRewrite, stop, control, paused, current, states, unread, draft, disconnected,
   }
 })

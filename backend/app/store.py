@@ -113,6 +113,11 @@ def _restore_event(data: dict) -> Event:
     return Event(**data, reasoning_content=reasoning, context_scope=scope, token_anchor=anchor)
 
 
+def _message_title(payload: dict) -> str:
+    text = payload["content"][len(payload.get("skill_command", "")):]
+    return " ".join(text.split())[:30] or "新对话"
+
+
 async def save_event(session_id: str, ev: Event) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
@@ -126,9 +131,7 @@ async def save_event(session_id: str, ev: Event) -> None:
         if not cursor.rowcount:
             raise LookupError("会话已删除或不存在")
         if ev.type == "user_message" and (ev.seq == 1 or (ev.seq == 2 and ev.payload.get("run_id"))):
-            text = ev.payload["content"][len(ev.payload.get("skill_command", "")):]
-            title = " ".join(text.split())[:30] or "新对话"
-            await db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
+            await db.execute("UPDATE sessions SET title = ? WHERE id = ?", (_message_title(ev.payload), session_id))
         await db.commit()
 
 
@@ -145,6 +148,40 @@ async def load_events(session_id: str) -> list[Event]:
         _restore_event({**dict(r), "payload": json.loads(r["payload"])})
         for r in rows
     ]
+
+
+async def replace_turn(sid: str, start: int, user: Event, content: str, run_id: str, last: Event) -> None:
+    """在同一事务里替换目标轮次，保留之前的事件、摘要和子任务。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        tail = await db.execute_fetchall(
+            "SELECT seq, ts FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1", (sid,))
+        if tail != [(last.seq, last.ts)]:
+            raise ValueError("对话已更新，请刷新后重试")
+
+        # 子任务可能是对已有角色的追加。只移除被回退的运行，保留该角色更早的轮次。
+        await db.execute(
+            """DELETE FROM child_turns WHERE parent_id=? AND
+               json_extract(events, '$[#-1].payload.run_id') IN (
+                   SELECT json_extract(payload, '$.run_id') FROM events
+                   WHERE session_id=? AND seq>=? AND type='subagent_start')""",
+            (sid, sid, start))
+        await db.execute(
+            """DELETE FROM context_summaries WHERE session_id=? AND (
+               (agent_id='main' AND end_seq>=?) OR agent_id IN (
+                   SELECT agent FROM events WHERE session_id=? AND seq>=? AND type='subagent_start'))""",
+            (sid, start, sid, start))
+        await db.execute("DELETE FROM run_checkpoints WHERE session_id=?", (sid,))
+        await db.execute("DELETE FROM events WHERE session_id=? AND seq>=?", (sid, start))
+        now = time.time()
+        payload = user.payload | {"run_id": run_id, "content": content}
+        await db.executemany(
+            "INSERT INTO events(session_id,seq,type,agent,payload,ts) VALUES (?,?,?,?,?,?)",
+            [(sid, start, "turn_start", "assistant", json.dumps({"run_id": run_id}), now),
+             (sid, start + 1, "user_message", user.agent, json.dumps(payload, ensure_ascii=False), now)])
+        if start == 1 and content != user.payload["content"]:
+            await db.execute("UPDATE sessions SET title=? WHERE id=?", (_message_title(payload), sid))
+        await db.commit()
 
 
 async def project_for_session(session_id: str) -> Path:

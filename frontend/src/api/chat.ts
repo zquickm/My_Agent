@@ -117,6 +117,10 @@ export function controlRun(id: string, owner: string, action: Control, seq: numb
   return postRun('/api/sessions/' + encodeURIComponent(id) + '/control', { owner, action, seq, message_id })
 }
 
+export function rewriteTurn(id: string, seq: number, last_user_ts: number, content?: string) {
+  return postRun('/api/sessions/' + encodeURIComponent(id) + '/rewrite', { seq, last_user_ts, content })
+}
+
 export async function loadHistory(sessionId: string): Promise<ChatEvent[]> {
   return (await request(`/api/sessions/${encodeURIComponent(sessionId)}/events`)).json()
 }

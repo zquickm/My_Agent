@@ -12,8 +12,9 @@ import httpx2
 from test_subagents import Fixture
 from app import llm, plugins, runtime, store, tools
 from app.main import app, execute_run
-from app.session import to_llm_messages
+from app.session import SessionLog, to_llm_messages
 from app.checkpointer import Checkpointer
+from app.compaction import history_version
 
 
 class Background(Fixture, unittest.IsolatedAsyncioTestCase):
@@ -48,6 +49,106 @@ class Background(Fixture, unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(6):
             while not check():
                 await asyncio.sleep(0.01)
+
+    async def test_edit_replaces_suffix_only(self):
+        for text in ("保留", "改写", "移除"):
+            await self.send(text)
+            await self.until(lambda: self.rt.task is None)
+        history = await store.load_events("a")
+        users = [e for e in history if e.type == "user_message"]
+        children = [e.agent for e in history if e.type == "subagent_start"]
+        self.assertEqual(len(children), 3)
+        prefix = [e for e in history if e.seq < users[1].seq - 1]
+        key = ("a", "main")
+        parent = None
+        for end in [prefix[-1].seq, history[-1].seq]:
+            record = dict(parent_summary_id=parent, start_seq=1, end_seq=end,
+                          history_version=history_version(SessionLog("a", history).events, end),
+                          summary="保留摘要" if not parent else "过期摘要", model="deepseek-flash",
+                          input_tokens=1000, output_tokens=5)
+            parent = await store.save_summary(key, record)
+            self.assertTrue(await store.finish_summary(key, parent, apply=True))
+
+        seen = []
+
+        async def model(messages, *args, **kwargs):
+            seen.extend(messages)
+            yield llm.LLMChunk(text="新回复", finish="stop")
+
+        url = "/api/sessions/a/rewrite"
+        edit = dict(seq=users[1].seq, last_user_ts=users[-1].ts, content="新问题")
+        with patch.object(llm, "stream_completion", model):
+            result = await self.client.post(url, json=edit)
+            self.assertEqual(result.status_code, 202, result.text)
+            await self.until(lambda: self.rt.task is None)
+        after = await store.load_events("a")
+        self.assertEqual(after[:len(prefix)], prefix)
+        self.assertEqual([e.payload["content"] for e in after if e.type == "user_message"], ["保留", "新问题"])
+        self.assertEqual([m["content"] for m in seen if m["role"] == "user"][-1], "新问题")
+        self.assertIn("保留摘要", seen[1]["content"])
+        self.assertNotIn("过期摘要", str(seen))
+        self.assertEqual(sum(e.type == "turn_start" for e in after), 2)
+        self.assertEqual((await store.load_child("a", children[0]))[0], "explorer")
+        for child in children[1:]:
+            with self.assertRaises(ValueError):
+                await store.load_child("a", child)
+        self.assertEqual((await self.client.post(url, json=edit)).status_code, 409)
+        self.assertEqual(after, await store.load_events("a"))
+
+    async def test_regenerate_preserves_skill_and_settings(self):
+        async def model(messages, *args, **kwargs):
+            yield llm.LLMChunk(text="完成", finish="stop")
+
+        with patch.object(llm, "stream_completion", model):
+            request = dict(session_id="a", content="/text-summary 原问题", model="deepseek-v4-pro", reasoning_effort="off")
+            self.assertEqual((await self.client.post("/api/runs", json=request)).status_code, 202)
+            await self.until(lambda: self.rt.task is None)
+            for content in [None, "新问题"]:
+                history = await store.load_events("a")
+                user = next(e for e in history if e.type == "user_message")
+                body = dict(seq=user.seq, last_user_ts=user.ts)
+                if content:
+                    body["content"] = content
+                result = await self.client.post("/api/sessions/a/rewrite", json=body)
+                self.assertEqual(result.status_code, 202, result.text)
+                await self.until(lambda: self.rt.task is None)
+                after = await store.load_events("a")
+                [message] = [e.payload for e in after if e.type == "user_message"]
+                self.assertNotEqual(message["run_id"], user.payload["run_id"])
+                self.assertEqual(message["content"], "/text-summary " + (content or "原问题"))
+                self.assertEqual(message["skill"], "text-summary")
+                self.assertEqual(sum(e.type == "skill_start" for e in after), 1)
+                [agent] = [e.payload for e in after if e.type == "agent_start"]
+                self.assertEqual((agent["model"], agent["reasoning_effort"]), ("deepseek-v4-pro", "off"))
+                self.assertEqual(after[-2].payload["status"], "completed")
+                self.assertEqual((await store.list_sessions())[0]["title"], content or "测试")
+                self.assertEqual(llm.summarize_title.await_count, 1)
+
+    async def test_rewrite_rejects_busy_invalid_and_stale_requests(self):
+        url = "/api/sessions/a/rewrite"
+        await self.send("普通调用")
+        await self.until(lambda: self.rt.task is None)
+        history = await store.load_events("a")
+        user = next(e for e in history if e.type == "user_message")
+        body = dict(seq=user.seq, last_user_ts=user.ts)
+        for change, status in [({"content": " "}, 422), ({"seq": 1}, 409), ({"last_user_ts": 0}, 409)]:
+            self.assertEqual((await self.client.post(url, json=body | change)).status_code, status)
+        self.assertEqual(history, await store.load_events("a"))
+        release = asyncio.Event()
+
+        async def model(*args, **kwargs):
+            await release.wait()
+            yield llm.LLMChunk(text="结束", finish="stop")
+
+        with patch.object(llm, "stream_completion", model):
+            await self.send("处理中")
+            self.assertEqual((await self.client.post(url, json=body)).status_code, 409)
+            await self.control("pause")
+            await self.send("排队中")
+            self.assertEqual((await self.client.post(url, json=body)).status_code, 409)
+            release.set()
+            await self.control("resume")
+            await self.until(lambda: self.rt.task is None)
 
     async def test_pause_and_steer_while_thread_pool_busy(self):
         """线程一直被占用时也能挂起，恢复后跳过已过时的操作。"""

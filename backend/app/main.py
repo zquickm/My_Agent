@@ -24,7 +24,7 @@ from app.events import Event, sse
 from app.compaction import compactions
 from app.workspace import project_root
 from app.loop import run_turn
-from app.session import SessionLog
+from app.session import SessionLog, finish_on_cancel
 
 
 @asynccontextmanager
@@ -382,7 +382,6 @@ async def chat(req: ChatRequest, request: Request):
 async def chat_body(req: ChatRequest, spec: AgentSpec, rt: Runtime | None = None):
     """记录用户消息、模型输出和结束事件。"""
     log = SessionLog(req.session_id, await store.load_events(req.session_id))
-    first_message = not log.events
 
     async def emit(type_: str, **payload) -> str:
         """保存一个会话事件并编码成 SSE 消息。"""
@@ -409,14 +408,20 @@ async def chat_body(req: ChatRequest, spec: AgentSpec, rt: Runtime | None = None
         if skill_command is not None:
             message["skill_command"] = skill_command
 
-    previous = turn_events(log.events, log.run_id) if rt and rt.recovering else []
-    log.resuming = bool(previous)
+    # 编辑和重新生成已在事务中写入新轮次的开头，只有重启恢复才重建执行进度。
+    previous = turn_events(log.events, log.run_id) if rt else []
+    first_message = not log.size
+    log.resuming = bool(rt and rt.recovering and previous)
     if previous:
         log.step = sum(e.type == "step_start" for e in previous)
         log.in_step = log.step > sum(e.type == "step_end" for e in previous)
     if not previous:
         yield await emit("turn_start")
-    if not any(e.type == "user_message" for e in previous):
+    existing = next((e for e in previous if e.type == "user_message"), None)
+    if existing:
+        # 已落库消息沿用原来的技能绑定，正文中的斜杠不额外触发技能。
+        skill_name = existing.payload.get("skill")
+    else:
         yield await emit("user_message", **message)
     task_text = req.content[len(message.get("skill_command", "")):]
     title_task = (
@@ -497,3 +502,71 @@ async def control(session_id: str, req: ControlRequest):
     if rt is None:
         raise HTTPException(409, "当前会话没有可控制的任务")
     return await rt.command(**req.model_dump())
+
+
+class RewriteRequest(BaseModel):
+    seq: int = Field(gt=0)
+    last_user_ts: float
+    content: str | None = None
+
+
+@app.post("/api/sessions/{session_id}/rewrite", status_code=202)
+async def rewrite(session_id: str, req: RewriteRequest):
+    """指定新正文时编辑，省略正文时按原问题重新生成。"""
+    if req.content is not None and not req.content.strip():
+        raise HTTPException(422, "消息内容不能为空")
+    with claim_session(session_id):
+        if not await store.has_session(session_id):
+            raise HTTPException(404, "会话不存在")
+        if session_id not in runtime.sessions:
+            runtime.sessions[session_id] = Runtime(session_id, execute_run)
+        rt = runtime.sessions[session_id]
+        async with rt.commands:
+            events = await store.load_events(session_id)
+            users = [e for e in events if e.type == "user_message"]
+            user = next((e for e in users if e.seq == req.seq), None)
+            if not user or users[-1].ts != req.last_user_ts:
+                raise HTTPException(409, "对话已更新，请刷新后重试")
+
+            # 兼容旧会话中没有 turn_start 的首条用户消息。
+            start = user.seq
+            settings = {}
+            for event in events:
+                if event.seq == user.seq - 1 and event.type == "turn_start":
+                    start = event.seq
+                if event.seq <= user.seq:
+                    continue
+                if event.type in {"turn_start", "user_message"}:
+                    break
+                if event.type == "agent_start":
+                    settings = event.payload
+                    break
+            skill = user.payload.get("skill")
+            content = user.payload["content"]
+            if req.content is not None:
+                command = user.payload.get("skill_command")
+                content = (command + " " if command else "") + req.content.strip()
+            try:
+                spec = default_spec().resolve(settings.get("model"), settings.get("reasoning_effort"))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if skill and (not spec.permits_skill(skill) or not plugins.get("skill", skill)):
+                raise HTTPException(422, "原消息使用的技能已不可用")
+            item = runtime.Message(ChatRequest(
+                session_id=session_id, content=content, skill=skill,
+                model=spec.model, reasoning_effort=spec.reasoning_effort))
+
+            async def replace_and_run():
+                await compactions.cancel(session_id)
+                try:
+                    await store.replace_turn(session_id, start, user, content, item.id, events[-1])
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                # 新旧事件会复用序号，所有窗口都要先切换到新的时间线。
+                runtime.publish(dict(session=session_id, rewritten=True))
+                rt.next_turn.append(item)
+                rt.schedule()
+                await rt.save()
+                return rt.state()
+
+            return await finish_on_cancel(replace_and_run())
