@@ -28,6 +28,16 @@ class Counting(unittest.TestCase):
         self.assertEqual(estimate_text("字a🙂"), 2)
         self.assertIsNone(Usage.read(dict(prompt_tokens=-1, completion_tokens=1)))
 
+    def test_cache_hit_fields(self):
+        counts = dict(prompt_tokens=100, completion_tokens=50)
+        self.assertEqual(Usage.read(counts), Usage(100, 50))
+        details = SimpleNamespace(cached_tokens=75)
+        self.assertEqual(Usage.read(SimpleNamespace(**counts, prompt_tokens_details=details)), Usage(100, 50, 75))
+        self.assertEqual(Usage.read(dict(**counts, prompt_tokens_details={"cached_tokens": 100})), Usage(100, 50, 100))
+        self.assertEqual(Usage.read(dict(**counts, prompt_cache_hit_tokens=0)), Usage(100, 50, 0))
+        for invalid in (-1, 101, True, "12"):
+            self.assertEqual(Usage.read(dict(**counts, prompt_cache_hit_tokens=invalid)), Usage(100, 50))
+
     def test_calibration_requires_exact_prefix(self):
         counter = TokenCounter()
         prompt = [{"role": "user", "content": "测试"}]
@@ -493,7 +503,10 @@ class Streaming(Fixture, unittest.TestCase):
                 frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
                 usage = [e["payload"] for e in frames if e["type"] == "context_usage"]
                 self.assertTrue(usage[0]["estimated"])
+                self.assertIsNone(usage[0]["cache_hit_tokens"])
                 self.assertFalse(usage[1]["estimated"])
+                self.assertEqual(usage[1]["prompt_tokens"], 50000)
+                self.assertEqual(usage[1]["cache_hit_tokens"], 48000)
                 self.assertEqual(usage[1]["used_tokens"], 50080)
                 self.assertEqual(sum(usage[1]["breakdown"].values()), 50080)
             self.assertTrue(50000 < usage[0]["used_tokens"] < 50080)

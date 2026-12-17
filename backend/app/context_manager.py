@@ -239,6 +239,8 @@ class ContextManager:
         parts["current_task"] = parts.get("current_task", 0) + output
         await self.log.append("context_usage", agent="main", model=self.model,
                               used_tokens=total, context_window=self.budget.window,
+                              prompt_tokens=usage.prompt if usage else None,
+                              cache_hit_tokens=usage.cache_hit if usage else None,
                               estimated=usage is None, breakdown=parts)
 
     async def check_tools(self, tokens: int, calls: list[llm.ToolCall], skill_outputs: dict[str, str]):

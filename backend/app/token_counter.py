@@ -17,18 +17,23 @@ def encode(value: object) -> bytes:
 class Usage:
     prompt: int
     completion: int
+    cache_hit: int | None = None
 
     @classmethod
     def read(cls, raw) -> "Usage | None":
         if not raw:
             return None
 
-        def field(name):
-            return raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
+        def field(name, source=raw):
+            return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
 
         prompt, completion = field("prompt_tokens"), field("completion_tokens")
         if type(prompt) is int and prompt > 0 and type(completion) is int and completion >= 0:
-            return cls(prompt, completion)
+            # 两种字段表示同一批命中量，缺失时不能当作零命中。
+            hit = field("prompt_cache_hit_tokens")
+            if hit is None:
+                hit = field("cached_tokens", field("prompt_tokens_details"))
+            return cls(prompt, completion, hit if type(hit) is int and 0 <= hit <= prompt else None)
         return None
 
 
