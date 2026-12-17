@@ -66,6 +66,10 @@ function confirmDelete(session: SessionInfo) {
             >
               <AppIcon v-if="session.pinned" name="pin" class="pinned-mark" />
               <span v-if="session.pinned" class="sr-only">已置顶</span>
+              <span v-if="store.states.get(session.session_id)?.status === 'paused' || store.states.get(session.session_id)?.status === 'pausing'"
+                title="已请求暂停" class="pause-mark">Ⅱ</span>
+              <span v-else-if="store.states.get(session.session_id)?.run_id" class="working" title="运行中" />
+              <span v-else-if="store.unread.has(session.session_id)" class="unread" title="有新回复" />
               <span class="r-title">{{ session.title || '新对话' }}</span>
             </button>
             <div class="row-actions">
@@ -99,6 +103,11 @@ function confirmDelete(session: SessionInfo) {
 </template>
 
 <style scoped>
+.pause-mark { color: #8a672d; font-size: 11px; }
+.working, .unread { flex: none; border-radius: 50%; }
+.working { width: 11px; height: 11px; border: 2px solid #bdd0fa; border-top-color: #326af6; animation: spin .85s linear infinite; }
+.unread { width: 7px; height: 7px; background: #326af6; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .panel { width: 220px; flex: none; background: #fbfcfd; border-right: 1px solid #eef0f3; padding: 14px 10px; display: flex; flex-direction: column; gap: 8px; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; }
 .panel-title { margin: 0 4px; font-size: 15px; color: #1f2329; }

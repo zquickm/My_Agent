@@ -93,3 +93,17 @@ test('中断补齐的工具结果标记为已中断并保留已完成工具', ()
   assert.equal(second.status, 'interrupted')
   assert.equal(second.output, '本轮已中断，未取得工具结果。')
 })
+
+test('同批工具分别标注待执行、开始、完成和引导后跳过', () => {
+  const { parts, push } = timeline()
+  for (const id of ['a', 'b']) push('tool_call', { name: 'read_file', call_id: id, operation_id: id })
+  const [first, second] = parts[0].items
+  assert.equal(first.status, 'pending')
+  push('operation_start', { operation_id: 'a' })
+  assert.equal(first.status, 'running')
+  assert.equal(second.status, 'pending')
+  push('tool_result', { call_id: 'a', output: '文件内容' })
+  push('tool_result', { call_id: 'b', status: 'skipped' })
+  assert.equal(first.status, 'completed')
+  assert.equal(second.status, 'skipped')
+})

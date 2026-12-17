@@ -1,12 +1,28 @@
-# My_Agent 子智能体
+# My_Agent 后端
 
 在 `backend` 目录执行 `uv run dev.py` 可启动本地开发服务，监听 `127.0.0.1:8000`。`app` 下的 Python 源码变动会重启服务，工具插件、角色和技能继续由应用按原有机制更新。修改环境变量后需手动重启。
+
+## 多会话与运行控制
+
+一个会话同时只运行一个主任务，后续消息默认按顺序排队。不同会话可并行运行，应用没有额外设置全局会话数或模型请求数上限。同步工具仍使用 AnyIO 线程池。每轮固定使用开始时的插件快照。
+
+| 接口 | 用途 |
+|---|---|
+| `POST /api/runs` | 提交 `session_id` 和 `content`，返回 202 和会话运行状态。已有主任务时，新消息进入 `queue` |
+| `GET /api/events` | 订阅所有会话的 SSE。首帧是运行快照，后续按会话推送状态和事件。断开订阅不会停止后台任务 |
+| `GET /api/sessions/{session_id}/events` | 读取已保存的会话历史，客户端按会话和 `seq` 合并实时事件与历史 |
+| `POST /api/sessions/{session_id}/control` | 传当前状态的 `owner` 和 `action`。暂停用 `pause` 并附上已展示的 `seq`，继续用 `resume`。将排队消息插入当前轮用 `steer`，删除用 `remove`，两者需附 `message_id` |
+| `POST /api/sessions/{session_id}/agents/{agent_id}/runs/{run_id}/interrupt` | 中断指定运行，主任务的 `agent_id` 为 `main`。运行编号过期时返回 409 |
+
+点击暂停后前端立即冻结展示。后端撤销尚在等待独占资源或线程的申请，已启动的操作收尾后再挂起。恢复时继续未执行的操作。Steer 保留已完成结果，为尚未启动的旧工具调用补齐跳过记录，由模型结合最新指令重新决策。中断会结束本轮，已启动的同步工具可能仍会执行完毕。
+
+重启后根据 SQLite 中的检查点和事件重建待恢复任务。用户主动继续前不会自动发起模型或工具调用。若操作结果不明确，查看状态中的 `problem` 并核验外部结果，系统会阻止直接重试。旧版 `POST /api/chat` 仍提供单次流式响应，使用后台控制功能时请走 `POST /api/runs`。
 
 ## 模型与思考强度
 
 在 .env 中设置 LLM_API_KEY 和 LLM_BASE_URL，在 models.yaml 中配置默认模型及可选模型。启动时加载目录，调整配置后请重启。服务地址及密钥由同一组模型共享，前端通过 GET /api/models 获取模型名称、上下文窗口和可选档位。
 
-聊天框中的选择通过 POST /api/chat 的 model 和 reasoning_effort 字段发送。请求未指定时优先采用主角色配置，再采用目录默认值。子角色默认继承本轮模型及强度，显式切换到其他模型时用目标模型默认强度，角色也可单独设置 reasoning_effort。标题请求使用主角色本轮模型。刷新后恢复当前会话最近一次选择，新会话沿用浏览器上次选择。
+聊天框中的选择通过 POST /api/runs 的 model 和 reasoning_effort 字段发送。请求未指定时优先采用主角色配置，再采用目录默认值。子角色默认继承本轮模型及强度，显式切换到其他模型时用目标模型默认强度，角色也可单独设置 reasoning_effort。标题请求使用主角色本轮模型。刷新后恢复当前会话最近一次选择，新会话沿用浏览器上次选择。
 
 模型未配置 reasoning 时隐藏强度菜单。format 为 thinking 时用 thinking.type 控制开关，启用时另传 reasoning_effort。format 为 reasoning_effort 时直接传档位原值。配置 off 等档位前需确认接口接受对应值。
 
@@ -44,9 +60,9 @@ disabled_skills: [calculation-check]
 根据源文件和调用方给出可复核的审查意见，注明未运行的测试。
 ```
 
-可在文件头加入 `model`，省略时继承父角色的模型。修改时同步更新版本号，所有进行中的聊天结束后刷新。格式错误时保留上一版。只安装可信配置。
+可在文件头加入 `model`，省略时继承父角色的模型。修改时同步更新版本号，刷新后新轮次使用新版，正在执行的后台任务继续使用旧版。格式错误时保留上一版。只安装可信配置。
 
-调用程序可在 `POST /api/chat` 的请求体中加入 `temporary_agents`。下例中的 session_id 需替换为已创建的会话编号。
+调用程序可在 `POST /api/runs` 的请求体中加入 `temporary_agents`。下例中的 session_id 需替换为已创建的会话编号。
 
 ```json
 {
@@ -90,6 +106,8 @@ Fork 包含当前用户消息，不包含本批未完成的工具请求或后续
 
 ## 工具和技能
 
+多个工具共享同一可变资源时，可在插件顶层声明相同的非空字符串 `EXCLUSIVE_RESOURCE`。例如 SAM3 声明 `EXCLUSIVE_RESOURCE = "sam3_processor"`，调度器会在申请线程、记录操作开始前等待该资源，每次调用的产物也会写入独立目录。未声明的工具照常执行。该机制仅协调同一后端事件循环内经 Agent 调度的调用，不能约束独立脚本、其他进程或外部文件编辑器。
+
 加载技能时可以同批执行已授权的 `list_directory`、`read_file` 和 `search_file`。依赖技能正文的操作在下一次请求中执行。
 
 - 主智能体和子智能体默认不限制工具调用轮数。需要上限时，将 `app/loop.py` 的 `MAX_TOOL_STEPS` 从 `None` 改为正整数。每个智能体独立计数，模型一次回复请求多个工具计一轮。子任务仍受执行时限约束。
@@ -112,3 +130,5 @@ Fork 包含当前用户消息，不包含本批未完成的工具请求或后续
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -v
 ```
+
+`test_runtime.py` 覆盖跨项目并发、暂停恢复、插队、中断和资源释放。`test_sam3.py` 使用模拟处理器并核对实际生成的图片和压缩文件，需要 NumPy、Pillow 和 PyTorch，缺少时自动跳过。该测试不需要 GPU 或模型权重。

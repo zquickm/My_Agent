@@ -7,6 +7,7 @@ import logging
 import re
 import sys
 from contextlib import aclosing, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -83,16 +84,49 @@ _entries: dict[Path, Entry] = {}
 _by_name: dict[tuple[str, str], Entry] = {}
 
 
+# 后台任务持有发布时的注册表，热更新只替换后续轮次看到的版本。
+_pinned: ContextVar[dict | None] = ContextVar("pinned_plugins", default=None)
+_users: dict[int, int] = {}
+_retired: dict[int, str | ModuleType] = {}
+
+
+@asynccontextmanager
+async def snapshot(gate: Gate):
+    async with gate.turn():
+        registry = _by_name
+        for entry in registry.values():
+            key = id(entry)
+            _users[key] = _users.get(key, 0) + 1
+    token = _pinned.set(registry)
+    try:
+        yield
+    finally:
+        _pinned.reset(token)
+        for entry in registry.values():
+            key = id(entry)
+            _users[key] -= 1
+            if not _users[key]:
+                del _users[key]
+                old = _retired.pop(key, None)
+                if isinstance(old, ModuleType):
+                    _unload(old)
+
+
+def registry_view():
+    pinned = _pinned.get()
+    return _by_name if pinned is None else pinned
+
+
 def get(kind: str, name: str) -> Entry | None:
     """按类型和名称查找当前生效的条目。"""
-    return _by_name.get((kind, name))
+    return registry_view().get((kind, name))
 
 
 def entries(kind: str) -> list[Entry]:
     """按名称列出指定类型的条目。"""
     return [
         entry
-        for key, entry in sorted(_by_name.items())
+        for key, entry in sorted(registry_view().items())
         if key[0] == kind
     ]
 
@@ -210,7 +244,17 @@ def _read_markdown(source: str) -> tuple[dict, str]:
 async def read_skill_body(entry: Entry) -> str:
     """从磁盘读取本轮选中版本的正文。"""
     assert isinstance(entry.payload, Path)
-    return await store.load_skill_body(entry.payload, entry.version)
+    old = _retired.get(id(entry))
+    if isinstance(old, str):
+        return old
+    try:
+        return await store.load_skill_body(entry.payload, entry.version)
+    except RuntimeError:
+        # 查库期间可能刚好完成了版本替换。
+        old = _retired.get(id(entry))
+        if isinstance(old, str):
+            return old
+        raise
 
 
 def _read_entry(
@@ -287,6 +331,12 @@ async def refresh_tools(changed: set[Path] | None = None) -> None:
 
     with anyio.CancelScope(shield=True):
         try:
+            # 只在版本即将被替换且仍有任务引用时保留旧正文，正常请求继续按需读取。
+            for path, entry in previous.items():
+                if entry.kind == "skill" and pending.get(path) is not entry and id(entry) in _users:
+                    body = await store.load_skill_body(path, entry.version)
+                    if id(entry) in _users:
+                        _retired[id(entry)] = body
             await store.save_plugin_manifest(
                 [
                     (entry.kind, entry.name, str(path), entry.version)
@@ -305,7 +355,10 @@ async def refresh_tools(changed: set[Path] | None = None) -> None:
 
         for path, entry in previous.items():
             if pending.get(path) is not entry and isinstance(entry.payload, ModuleType):
-                _unload(entry.payload)
+                if id(entry) in _users:
+                    _retired[id(entry)] = entry.payload
+                else:
+                    _unload(entry.payload)
 
 
 async def watch_plugins(gate: Gate, *, task_status: TaskStatus[None]) -> None:

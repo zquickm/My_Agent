@@ -9,12 +9,12 @@ import ActivityLog from '../components/ActivityLog.vue'
 import { fetchSkills, type SkillInfo } from '../api/chat'
 
 const store = useChatStore()
-const input = ref('')
+const input = computed({ get: () => store.draft.text, set: text => { store.draft.text = text } })
 const inputEl = ref<HTMLInputElement | null>(null)
 const threadEl = ref<HTMLElement | null>(null)
 
 const skills = ref<SkillInfo[]>([])
-const selectedSkill = ref<string>()
+const selectedSkill = computed({ get: () => store.draft.skill, set: skill => { store.draft.skill = skill } })
 const skillStatus = ref('')
 const inputFocused = ref(false)
 const skillButtonOpen = ref(false)
@@ -146,8 +146,6 @@ async function submit() {
   if (!text || store.busy || !store.currentModel) return
   skillButtonOpen.value = false
   const skill = selectedSkill.value
-  input.value = ''
-  selectedSkill.value = undefined
   await store.send(text, skill)
   await nextTick()
   inputEl.value?.focus()
@@ -174,6 +172,9 @@ watch(
   <div class="chat" :class="{ empty: !store.nodes.length }">
     <div class="chat-top">
       <span class="title">{{ title }}</span>
+      <span v-if="store.disconnected" class="connection" role="status">重新连接中…</span>
+      <button v-if="store.activeRunId && store.current?.open" type="button" class="interrupt" :disabled="store.stopping"
+        @click="store.stop">{{ store.stopping ? '正在中断…' : '中断任务' }}</button>
     </div>
 
     <div class="thread" ref="threadEl" @scroll.passive="trackScroll">
@@ -185,10 +186,11 @@ watch(
           <template v-else>
             <template v-for="(part, index) in node.parts" :key="part.seq">
               <ActivityLog v-if="part.kind === 'group'" :items="part.items" :session="store.sessionId" />
-              <MarkdownRenderer v-else :text="part.text" :streaming="!node.done && index === node.parts.length - 1" />
+              <p v-else-if="part.kind === 'steer'" class="steer">{{ part.text }}</p>
+              <MarkdownRenderer v-else :text="part.text" :streaming="!store.paused && !node.done && index === node.parts.length - 1" />
             </template>
             <p v-if="node.interrupted" class="interrupted">已中断</p>
-            <div v-if="!node.done && node.parts.at(-1)?.kind !== 'text'" class="dots" role="status" aria-label="正在思考"><i></i><i></i><i></i></div>
+            <div v-if="!store.paused && !node.done && node.parts.at(-1)?.kind !== 'text'" class="dots" role="status" aria-label="正在思考"><i></i><i></i><i></i></div>
           </template>
         </div>
       </div>
@@ -203,6 +205,19 @@ watch(
           <path d="M6 36 18 20M30 20 42 36" opacity=".38" />
         </svg>
         <h1>今天想做什么？</h1>
+      </div>
+      <div v-if="store.current?.queue.length" class="inbox" aria-label="待处理消息">
+        <div v-for="item in store.current.queue" :key="item.id" class="queued">
+          <span v-if="item.queue === 'step'" class="next-step">下一步</span>
+          <span class="queued-text" :title="item.content">{{ item.skill ? '/' + item.skill + ' ' : '' }}{{ item.content }}</span>
+          <button v-if="item.queue === 'turn' && store.current.open" type="button" title="插入当前任务" aria-label="插入当前任务"
+            @click="store.control('steer', item.id)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v10H4m6-6-6 6 6 6"/></svg>
+          </button>
+          <button type="button" title="移除消息" aria-label="移除消息" @click="store.control('remove', item.id)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+          </button>
+        </div>
       </div>
       <form class="composer" @submit.prevent="submit">
         <div v-if="skillMenuOpen" class="skill-menu">
@@ -250,7 +265,7 @@ watch(
             :aria-expanded="skillMenuOpen"
             :aria-controls="skillMenuOpen ? 'skill-options' : undefined"
             :aria-activedescendant="activeSkillId"
-            :placeholder="selectedSkill ? undefined : '输入你的问题，或按 / 选择技能'"
+            :placeholder="selectedSkill ? undefined : store.activeRunId || store.paused ? '输入补充指令或下一个任务' : '输入你的问题，或按 / 选择技能'"
             @focus="inputFocused = true"
             @blur="inputFocused = false; skillButtonOpen = false"
             @input="onComposerInput"
@@ -262,18 +277,18 @@ watch(
             :aria-expanded="skillMenuOpen" @mousedown.prevent @click="openSkills"><AppIcon name="book" />技能</button>
           <ModelPicker />
           <ContextIndicator />
-          <span v-if="store.stopping" class="stopping-status" role="status">正在停止…</span>
           <button
-            v-if="store.activeRunId"
+            v-if="!input.trim() && (store.activeRunId || store.paused)"
             type="button"
             class="send"
             :disabled="store.stopping"
-            :aria-label="store.stopping ? '正在停止' : '停止生成'"
-            :title="store.stopping ? '正在停止' : '停止生成'"
-            @click="store.stop"
+            :aria-label="store.paused ? '继续执行' : '暂停任务'"
+            :title="store.paused ? '继续执行' : '暂停展示，当前模型请求或工具完成后挂起'"
+            @click="store.control(store.paused ? 'resume' : 'pause')"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none" />
+              <path v-if="store.paused" d="M8 5 19 12 8 19Z" fill="currentColor" style="stroke:none" />
+              <rect v-else x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none" />
             </svg>
           </button>
           <button v-else type="submit" class="send" :disabled="store.busy || !store.currentModel || !input.trim()" aria-label="发送">
@@ -287,6 +302,18 @@ watch(
 </template>
 
 <style scoped>
+.interrupt { flex: none; margin-left: auto; padding: 4px 9px; border-radius: 8px; border: 1px solid #efdad6; color: #a63929; background: white; cursor: pointer; font-size: 12px; }
+.connection { color: #9a6418; font-size: 12px; margin-left: 12px; }
+.inbox { width: min(756px, 100%); margin: 0 auto 8px; max-height: 22dvh; overflow-y: auto; padding: 5px 8px; border: 1px solid #e4e9f2; border-radius: 15px; background: #f8faff; }
+.queued { display: flex; align-items: center; gap: 6px; padding: 3px 5px; font-size: 13px; color: #3f4c63; }
+.queued + .queued { border-top: 1px solid #e9edf5; }
+.queued-text { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.queued button { display: grid; place-items: center; width: 28px; height: 28px; color: #526079; background: none; border: 0; cursor: pointer; border-radius: 7px; }
+.queued button:hover { color: #235bd7; background: #e6eeff; }
+.queued svg { width: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; }
+.next-step { font-size: 12px; color: #235bd7; }
+.steer { margin: 12px 0 12px auto; width: fit-content; max-width: 78%; border-radius: 14px; padding: 10px 14px; background: #edf3ff; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #fff; container: chat / inline-size; }
 
 .chat-top { flex: none; height: 56px; display: flex; align-items: center; justify-content: center; padding-inline: 46px; }

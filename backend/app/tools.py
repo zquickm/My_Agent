@@ -1,12 +1,29 @@
 """为 Agent 提供工具描述和执行接口。"""
 
+import asyncio
 from types import ModuleType
+from weakref import WeakValueDictionary
 
 import anyio
 
 from app import plugins
 
 MAX_OUTPUT_CHARS = 4000
+
+_locks = WeakValueDictionary()
+
+
+def resource_lock(name: str) -> asyncio.Lock | None:
+    """同一事件循环中，共用资源的工具及其热更新版本使用同一把锁。"""
+    entry = plugins.get("tool", name)
+    resource = getattr(entry.payload, "EXCLUSIVE_RESOURCE", None) if entry else None
+    if not isinstance(resource, str) or not resource.strip():
+        return None
+    key = (asyncio.get_running_loop(), resource.strip())
+    lock = _locks.get(key)
+    if lock is None:
+        lock = _locks[key] = asyncio.Lock()
+    return lock
 
 
 def _describe(entry: plugins.Entry) -> dict:

@@ -11,6 +11,8 @@ from app.token_counter import Anchor
 
 # 聊天记录与执行过程共用一条事件流。
 EVENT_TYPES = (
+    "operation_start", "operation_end",
+    "turn_start", "turn_end", "step_start", "step_end", "user_steer",
     "context_usage",  # 上下文窗口的用量快照，不参与模型历史回放
     "user_message",   # payload: content   用户发言
     "agent_start",    #                    agent 开始处理这一轮

@@ -16,6 +16,7 @@ from app.compaction import compactions
 from app.config import SUBAGENT_TIMEOUT_SECONDS
 from app.events import Event
 from app.session import SessionLog
+from app.runtime import Runtime
 
 logger = logging.getLogger(__name__)
 MAX_REPORT_CHARS = 6000
@@ -64,6 +65,7 @@ class AgentManager:
         self, parent: str, limit: int = 4, timeout: float = SUBAGENT_TIMEOUT_SECONDS, *,
         temporary_agents: tuple[TemporaryAgent, ...] = (),
     ):
+        self.runtime: Runtime | None = None
         self.run_id = uuid4().hex
         self.main_task: asyncio.Task[None] | None = None
         self.stopping = False
@@ -140,13 +142,23 @@ class AgentManager:
                     raise ValueError("本轮没有这个任务")
                 if name == "interrupt_agent" and args.agent_id in self.run_ids:
                     self.interrupt(args.agent_id, self.run_ids[args.agent_id])
-                await asyncio.wait([job])
+                if self.runtime:
+                    self.runtime.waiting = True
+                    self.runtime.changed()
+                try:
+                    await asyncio.wait([job])
+                finally:
+                    if self.runtime:
+                        self.runtime.waiting = False
+                        self.runtime.changed()
                 result = {"agent_id": args.agent_id}
                 if job.cancelled():
                     result["status"] = "interrupted"
                 else:
                     result.update(job.result())
                 self.pending.discard(args.agent_id)
+                if self.runtime:
+                    self.runtime.child_state.pop(args.agent_id, None)
         except ValueError as exc:
             result = {"status": "error", "message": str(exc)}
         return json.dumps(result, ensure_ascii=False)
@@ -168,10 +180,38 @@ class AgentManager:
         log.scope = (self.parent, child)
         log.temporary = role in self.temporary_names
         self.run_ids[child] = uuid4().hex
+        log.run_id = self.run_ids[child]
+        log.runtime = self.runtime
+        if self.runtime:
+            self.runtime.children.add(child)
+            self.runtime.child_state[child] = dict(role=role, mode=mode, run_id=log.run_id,
+                                                   version=self.roles[role].version, active=True)
         self.jobs[child] = asyncio.create_task(self._monitored(log, self.roles[role], message, mode))
         self.pending.add(child)
         return {"agent_id": child, "role": role, "status": "started", "mode": mode or "resume",
                 "run_id": self.run_ids[child]}
+
+    def restore_children(self):
+        """重建等待关系，已完成的子任务只交付结果，不重复委派。"""
+        for child, saved in self.runtime.child_state.items():
+            self.pending.add(child)
+            if "result" in saved:
+                future = asyncio.get_running_loop().create_future()
+                future.set_result(saved["result"])
+                self.jobs[child] = future
+                continue
+            role = self.roles.get(saved["role"])
+            if role is None or role.version != saved["version"] or "events" not in saved:
+                raise llm.TurnError("子任务版本或检查点不匹配，无法安全恢复。")
+            log = SessionLog(child, [store._restore_event(dict(e, payload=e["payload"].copy()))
+                                     for e in saved["events"]], child=True)
+            log.temporary = False
+            log.runtime = self.runtime
+            log.scope = (self.parent, child)
+            log.run_id = self.run_ids[child] = saved["run_id"]
+            log.resuming = True
+            self.runtime.children.add(child)
+            self.jobs[child] = asyncio.create_task(self._monitored(log, role, "", saved["mode"]))
 
     def interrupt(self, agent_id: str, run_id: str) -> bool:
         """中断主智能体或指定子智能体的当前运行实例。"""
@@ -208,7 +248,7 @@ class AgentManager:
         run_id = self.run_ids[child]
 
         async def notify(kind: str, payload: dict) -> None:
-            if not self.observer:
+            if not self.observer or (self.runtime and self.runtime.closing):
                 return
             await self.observer(Event(
                 agent=child, type="subagent_" + kind,
@@ -229,6 +269,12 @@ class AgentManager:
         finally:
             # 结果已确定，发送结束事件期间仍允许收取结果，但不再接受取消。
             self.run_ids.pop(child, None)
+            if self.runtime and not self.runtime.closing:
+                if not log.temporary:
+                    self.runtime.child_state[child] = {"result": result}
+                    await self.runtime.save()
+                self.runtime.children.discard(child)
+                self.runtime.changed()
             if log.temporary or result["status"] != "completed":
                 await compactions.cancel(*log.scope)
             await notify("end", {"status": result["status"], "message": result.get("message", "")})
@@ -240,20 +286,28 @@ class AgentManager:
         from app.loop import run_turn
 
         assert isinstance(role.payload, AgentSpec)
-        start = log.size
+        saved = self.runtime.child_state[log.session_id] if log.resuming else {}
+        start = log.turn_offset = saved.get("start", log.size)
+        if self.runtime:
+            await self.runtime.save()
         try:
-            async with asyncio.timeout(self.timeout):
-                await log.append("user_message", content=message)
+            async with asyncio.timeout(saved.get("remaining", self.timeout)) as timeout:
+                log.timeout = timeout
+                if not log.resuming:
+                    await log.append("turn_start")
+                    await log.append("user_message", content=message)
                 try:
                     spec = role.payload.inherit(self.parent_spec)
                 except ValueError as exc:
                     raise llm.TurnError(str(exc)) from exc
-                await log.append("agent_start", role=role.name, version=role.version, mode=mode or "resume",
-                                 model=spec.model, reasoning_effort=spec.reasoning_effort)
+                if not log.resuming:
+                    await log.append("agent_start", role=role.name, version=role.version, mode=mode or "resume",
+                                     model=spec.model, reasoning_effort=spec.reasoning_effort)
                 async with aclosing(run_turn(log, spec=spec)) as frames:
                     async for _ in frames:
                         pass
                 await log.append("agent_end")
+                await log.append("turn_end", status="completed")
                 events = log.events[start:]
                 # 工具调用前的中间说明不作为最终答案回传。
                 last_result = max((i for i, ev in enumerate(events) if ev.type == "tool_result"), default=-1)

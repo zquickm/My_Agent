@@ -6,6 +6,7 @@ import subprocess
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import anyio
@@ -14,9 +15,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.types import Receive, Scope, Send
 
-from app import llm, models, plugins, store, tools
+from app import llm, models, plugins, runtime, store, tools
+from app.runtime import ChatRequest, Runtime
+from app.checkpointer import turn_events
 from app.agent_manager import AgentManager, available_roles, default_spec
-from app.agents import AgentSpec, TemporaryAgent
+from app.agents import AgentSpec
 from app.events import Event, sse
 from app.compaction import compactions
 from app.workspace import project_root
@@ -34,11 +37,13 @@ async def lifespan(app: FastAPI):
     try:
         async with anyio.create_task_group() as tasks:
             await tasks.start(plugins.watch_plugins, gate)
+            await runtime.restore_sessions(execute_run)
             try:
                 yield
             finally:
                 tasks.cancel_scope.cancel()
     finally:
+        await runtime.shutdown()
         await compactions.cancel()
         plugins.close_plugins()
 
@@ -50,7 +55,8 @@ _managers: dict[str, AgentManager] = {}
 @contextmanager
 def claim_session(session_id: str):
     # 回复和删除互斥，避免删除后继续写入流式事件。
-    if session_id in _active_sessions:
+    rt = runtime.sessions.get(session_id)
+    if session_id in _active_sessions or (rt and (rt.task or rt.next_turn or not rt.ready.is_set())):
         raise HTTPException(409, "该对话正在处理，请稍后再试")
     _active_sessions.add(session_id)
     try:
@@ -101,17 +107,6 @@ class ChatStream(StreamingResponse):
 
 
 app = FastAPI(title="My_Agent", lifespan=lifespan)
-
-
-class ChatRequest(BaseModel):
-    """声明聊天输入，技能名称可以省略。"""
-
-    session_id: str
-    content: str
-    skill: str | None = None
-    model: str | None = None
-    reasoning_effort: str | None = None
-    temporary_agents: tuple[TemporaryAgent, ...] = Field(default=(), max_length=12)
 
 
 class NewSessionRequest(BaseModel):
@@ -177,7 +172,8 @@ async def pick_project(request: Request):
 
 @app.post("/api/sessions")
 async def create_chat_session(req: NewSessionRequest):
-    session = await store.create_session(req.project_id, uuid4().hex)
+    occupied = tuple(sid for sid, rt in runtime.sessions.items() if rt.task)
+    session = await store.create_session(req.project_id, uuid4().hex, occupied)
     if session is None:
         raise HTTPException(404, "项目不存在")
     return session
@@ -195,6 +191,7 @@ async def delete_chat_session(session_id: str):
     with claim_session(session_id):
         await compactions.cancel(session_id)
         await store.delete_session(session_id)
+        runtime.sessions.pop(session_id, None)
     return Response(status_code=204)
 
 
@@ -255,6 +252,14 @@ async def list_agents():
 async def interrupt_agent(session_id: str, agent_id: str, run_id: str):
     """中断指定会话中的主任务或子任务。"""
     manager = _managers.get(session_id)
+    rt = runtime.sessions.get(session_id)
+    if agent_id == "main" and rt and rt.run_id == run_id and rt.open:
+        # 已接单但主协程尚未启动时也要接纳中断，避免第一步意外发出请求。
+        rt.interrupt_requested = True
+        rt.wake()
+        if manager is None or manager.main_task is None:
+            await rt.save()
+            return Response(status_code=204)
     if manager is None or not manager.interrupt(agent_id, run_id):
         raise HTTPException(409, "任务已结束或运行编号不匹配")
     return Response(status_code=204)
@@ -268,7 +273,7 @@ async def stream_turn(
     """执行主任务并通过队列发送实时事件。"""
     frames: asyncio.Queue[str | None] = asyncio.Queue(maxsize=128)
     closing = False
-    start = log.size
+    start = log.size - len(turn_events(log.events, manager.run_id)) if log.runtime else log.size
 
     async def publish(event: Event):
         await frames.put(sse(event))
@@ -284,19 +289,24 @@ async def stream_turn(
         failure = None
         try:
             try:
-                await log.append(
-                    "agent_start",
-                    role="default",
-                    version=default.version if default else None,
-                    model=spec.model,
-                    reasoning_effort=spec.reasoning_effort,
-                    run_id=manager.run_id,
-                )
-                if closing:
+                if not any(e.type == "agent_start" for e in log.events[start:]):
+                    await log.append(
+                        "agent_start",
+                        role="default",
+                        version=default.version if default else None,
+                        model=spec.model,
+                        reasoning_effort=spec.reasoning_effort,
+                        run_id=manager.run_id,
+                    )
+                if log.runtime and log.runtime.interrupt_requested:
+                    manager.stopping = True
+                if closing or manager.stopping:
                     raise asyncio.CancelledError
 
                 token = project_root.set(await store.project_for_session(log.session_id))
                 try:
+                    if log.resuming:
+                        manager.restore_children()
                     async with aclosing(run_turn(
                         log, skill_name=skill_name, spec=spec, manager=manager,
                     )) as events:
@@ -305,6 +315,8 @@ async def stream_turn(
                 finally:
                     project_root.reset(token)
             except asyncio.CancelledError:
+                if log.runtime and log.runtime.closing:
+                    raise
                 if not manager.stopping and not closing:
                     raise
                 reason = "user" if manager.stopping else "disconnect"
@@ -313,11 +325,16 @@ async def stream_turn(
             finally:
                 # 推理结束即关闭本轮取消入口，再回收子任务。
                 manager.main_task = None
+                if log.runtime and log.runtime.open:
+                    log.runtime.open = False
+                    log.runtime.changed()
                 await manager.close()
 
             if reason or failure:
                 await compactions.cancel(log.session_id)
                 await log.close_pending_calls(start)
+            if log.in_step:
+                await log.append("step_end", status="interrupted" if reason else "failed")
             if failure:
                 await log.append("error", message=failure)
             if reason:
@@ -359,55 +376,124 @@ async def chat(req: ChatRequest, request: Request):
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
-    async def stream() -> AsyncGenerator[str, None]:
-        """记录用户消息、模型输出和结束事件。"""
-        log = SessionLog(req.session_id, await store.load_events(req.session_id))
-        first_message = not log.events
+    return ChatStream(chat_body(req, spec), request.app.state.plugin_gate, req.session_id)
 
-        async def emit(type_: str, **payload) -> str:
-            """保存一个会话事件并编码成 SSE 消息。"""
-            return sse(await log.append(type_, **payload))
 
-        try:
-            manager = AgentManager(req.session_id, temporary_agents=req.temporary_agents)
-        except ValueError as exc:
-            yield sse(Event(type="error", payload={"message": str(exc)}))
-            yield sse(Event(type="done"))
-            return
-        manager.parent_spec = spec
-        skill_name = req.skill
-        skill_command = None
-        if skill_name is None:
-            # 手打命令的前缀随事件保存，供前端替换成技能标签。
-            match = re.match(r"^\s*/([A-Za-z0-9_-]{1,64})(?=\s|$)", req.content)
-            if match:
-                skill_name = match.group(1)
-                skill_command = match.group(0)
+async def chat_body(req: ChatRequest, spec: AgentSpec, rt: Runtime | None = None):
+    """记录用户消息、模型输出和结束事件。"""
+    log = SessionLog(req.session_id, await store.load_events(req.session_id))
+    first_message = not log.events
 
-        skill = plugins.get("skill", skill_name) if skill_name and spec.permits_skill(skill_name) else None
-        message = {"content": req.content}
-        if skill is not None:
-            message["skill"] = skill.name
-            if skill_command is not None:
-                message["skill_command"] = skill_command
+    async def emit(type_: str, **payload) -> str:
+        """保存一个会话事件并编码成 SSE 消息。"""
+        return sse(await log.append(type_, **payload))
 
+    try:
+        manager = AgentManager(req.session_id, temporary_agents=req.temporary_agents)
+    except ValueError as exc:
+        if rt:
+            raise
+        yield sse(Event(type="error", payload={"message": str(exc)}))
+        yield sse(Event(type="done"))
+        return
+    if rt:
+        manager.run_id = rt.run_id
+        manager.runtime = log.runtime = rt
+    log.run_id = manager.run_id
+    manager.parent_spec = spec
+    skill_name, skill_command = req.skill_input()
+    skill = plugins.get("skill", skill_name) if skill_name and spec.permits_skill(skill_name) else None
+    message = {"content": req.content}
+    if skill is not None:
+        message["skill"] = skill.name
+        if skill_command is not None:
+            message["skill_command"] = skill_command
+
+    previous = turn_events(log.events, log.run_id) if rt and rt.recovering else []
+    log.resuming = bool(previous)
+    if previous:
+        log.step = sum(e.type == "step_start" for e in previous)
+        log.in_step = log.step > sum(e.type == "step_end" for e in previous)
+    if not previous:
+        yield await emit("turn_start")
+    if not any(e.type == "user_message" for e in previous):
         yield await emit("user_message", **message)
-        task_text = req.content[len(message.get("skill_command", "")):]
-        title_task = (
-            asyncio.create_task(llm.summarize_title(task_text, model=spec.model)) if first_message else None
+    task_text = req.content[len(message.get("skill_command", "")):]
+    title_task = (
+        asyncio.create_task(llm.summarize_title(task_text, model=spec.model)) if first_message else None
+    )
+    try:
+        async with aclosing(stream_turn(log, manager, skill_name)) as frames:
+            async for frame in frames:
+                yield frame
+
+        status = "interrupted" if manager.stopping else (
+            "failed" if any(e.type == "error" for e in log.events if e.payload.get("run_id") == log.run_id)
+            else "completed"
         )
-        try:
-            async with aclosing(stream_turn(log, manager, skill_name)) as frames:
-                async for frame in frames:
-                    yield frame
+        yield await emit("turn_end", status=status)
+        if title_task is not None and not manager.stopping and (title := await title_task):
+            await store.set_title(req.session_id, title)
+        yield await emit("done")
+    finally:
+        if title_task is not None and not title_task.done():
+            with anyio.CancelScope(shield=True):
+                title_task.cancel()
+                await asyncio.gather(title_task, return_exceptions=True)
 
-            if title_task is not None and not manager.stopping and (title := await title_task):
-                await store.set_title(req.session_id, title)
-            yield await emit("done")
-        finally:
-            if title_task is not None and not title_task.done():
-                with anyio.CancelScope(shield=True):
-                    title_task.cancel()
-                    await asyncio.gather(title_task, return_exceptions=True)
 
-    return ChatStream(stream(), request.app.state.plugin_gate, req.session_id)
+class ControlRequest(BaseModel):
+    action: Literal["pause", "resume", "steer", "remove"]
+    owner: str
+    seq: int = Field(default=0, ge=0)
+    message_id: str = ""
+
+
+@app.get("/api/events")
+async def events():
+    return StreamingResponse(runtime.subscribe(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+async def execute_run(rt: Runtime, message: ChatRequest):
+    async with plugins.snapshot(app.state.plugin_gate):
+        spec = default_spec().resolve(message.model, message.reasoning_effort)
+        if not rt.recovering:
+            message.model, message.reasoning_effort = spec.model, spec.reasoning_effort
+            rt.versions = {f"{kind}/{item.name}": item.version
+                           for kind in ("agent", "tool", "skill") for item in plugins.entries(kind)}
+            await rt.save()
+        async with aclosing(chat_body(message, spec, rt)) as frames:
+            async for _ in frames:
+                pass
+
+
+@app.post("/api/runs", status_code=202)
+async def submit(req: ChatRequest):
+    """接受任务后立即返回，浏览器断连只会移除订阅。"""
+    sid = req.session_id
+    if not req.content.strip():
+        raise HTTPException(422, "请输入任务内容")
+    if not await store.has_session(sid):
+        raise HTTPException(404, "会话不存在")
+    if sid in _active_sessions:
+        raise HTTPException(409, "会话正由旧版聊天接口占用或正在删除")
+    try:
+        default_spec().resolve(req.model, req.reasoning_effort)
+        if req.temporary_agents:
+            AgentManager(sid, temporary_agents=req.temporary_agents)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    if sid not in runtime.sessions:
+        runtime.sessions[sid] = Runtime(sid, execute_run)
+    rt = runtime.sessions[sid]
+    return await rt.command("send", request=req)
+
+
+@app.post("/api/sessions/{session_id}/control")
+async def control(session_id: str, req: ControlRequest):
+    rt = runtime.sessions.get(session_id)
+    if rt is None:
+        raise HTTPException(409, "当前会话没有可控制的任务")
+    return await rt.command(**req.model_dump())

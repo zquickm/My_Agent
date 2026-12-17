@@ -37,9 +37,14 @@ class Budget:
                    min(policy.keep_max_tokens, int(trigger * policy.keep_ratio)), hard)
 
 
+def turn_start(event: Event) -> bool:
+    # 旧会话没有显式边界，只有这类历史才需要从用户输入推断。
+    return event.type == "turn_start" or (event.type == "user_message" and not event.payload.get("run_id"))
+
+
 def compression_end(history: list[Event], keep: int) -> int:
     """仅考虑当前用户消息之前的历史。完整保留最近一轮，再按预算逆序扩展。"""
-    starts = [i for i, event in enumerate(history) if event.type == "user_message"]
+    starts = [i for i, event in enumerate(history) if turn_start(event)]
     boundary = len(history)
     remaining = keep
     extra = int(keep * models.catalog.compaction.keep_overflow_ratio)
@@ -75,7 +80,7 @@ class ContextManager:
         self.failed = False
         events = log.events
         self.start = next((i for i in range(len(events) - 1, -1, -1)
-                           if events[i].type == "user_message"), 0)
+                           if turn_start(events[i])), 0)
         self.history = events[:self.start]
         self.cutoff: int | None = None
         self.prefix: list[dict] = []
@@ -110,13 +115,17 @@ class ContextManager:
         current_messages = to_llm_messages(events)
         # 显式技能属于本轮用户请求，正文只写入发送副本，不伪造模型的工具调用。
         instructions = ""
+        users = iter(m for m in current_messages if m["role"] == "user")
+        target = None
         for event in events:
+            if event.type in {"user_message", "user_steer"}:
+                target = next(users)
             if event.type == "skill_end" and not event.payload.get("failed"):
                 body = skill_outputs.get(event.payload.get("call_id"))
-                if body:
-                    instructions += f"\n\n本轮用户指定的技能 {event.payload['name']} 已加载，请遵循以下指令：\n{body}"
-        if instructions:
-            current_messages[0]["content"] += instructions
+                if body and target is not None:
+                    instruction = f"\n\n本轮用户指定的技能 {event.payload['name']} 已加载，请遵循以下指令：\n{body}"
+                    instructions += instruction
+                    target["content"] += instruction
         messages = self.prefix + current_messages
         categories = []
         for i, message in enumerate(messages):

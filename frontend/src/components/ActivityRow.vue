@@ -21,7 +21,7 @@ async function toggle() {
   }
 }
 const labels: Record<Status, string> = {
-  running: '运行中', completed: '已完成', error: '失败', timeout: '超时', interrupted: '已中断',
+  pending: '等待执行', skipped: '已跳过', running: '运行中', completed: '已完成', error: '失败', timeout: '超时', interrupted: '已中断',
 }
 const modes: Record<string, string> = { spawn: '独立', fork: 'Fork', resume: '追加' }
 const info = computed(() => {
@@ -40,6 +40,7 @@ const info = computed(() => {
   }
 })
 const duration = computed(() => {
+  if (props.item.status === 'pending' || props.item.status === 'skipped') return ''
   const diff = Math.max(0, (props.item.end ?? props.now) - props.item.start)
   if (diff < 1) return '<1 秒'
   if (diff < 60) return Math.floor(diff) + ' 秒'
@@ -75,6 +76,7 @@ async function interrupt() {
       <span v-if="item.kind === 'agent' && item.mode" class="mode">{{ modes[item.mode] ?? item.mode }}</span>
       <span class="state" :title="labels[item.status]">
         <i v-if="item.status === 'running'" class="spin" />
+        <span v-else-if="item.status === 'pending' || item.status === 'skipped'" aria-hidden="true">—</span>
         <AppIcon v-else :name="item.status === 'completed' ? 'check' : 'alert'" />
         <span v-if="item.status !== 'completed' || item.kind === 'agent'">{{ labels[item.status] }}</span>
       </span>

@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     created REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    snapshot TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS child_turns (
     turn_id INTEGER PRIMARY KEY,
     parent_id TEXT NOT NULL,
@@ -120,7 +125,7 @@ async def save_event(session_id: str, ev: Event) -> None:
         )
         if not cursor.rowcount:
             raise LookupError("会话已删除或不存在")
-        if ev.seq == 1 and ev.type == "user_message":
+        if ev.type == "user_message" and (ev.seq == 1 or (ev.seq == 2 and ev.payload.get("run_id"))):
             text = ev.payload["content"][len(ev.payload.get("skill_command", "")):]
             title = " ".join(text.split())[:30] or "新对话"
             await db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
@@ -171,7 +176,7 @@ async def register_project(path: Path) -> dict:
     return {"id": id_, "path": str(path), "name": path.name or str(path)}
 
 
-async def create_session(project_id: int, session_id: str) -> dict | None:
+async def create_session(project_id: int, session_id: str, excluded: tuple[str, ...] = ()) -> dict | None:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         # 查找和创建共用写事务，避免多个窗口同时创建空对话。
@@ -181,12 +186,12 @@ async def create_session(project_id: int, session_id: str) -> dict | None:
             SELECT s.id AS session_id, s.project_id, s.title, s.pinned,
                    0 AS n_events, s.created AS updated
             FROM sessions AS s
-            WHERE s.project_id = ?
+            WHERE s.project_id = ? AND s.id NOT IN (SELECT value FROM json_each(?))
               AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = s.id)
             ORDER BY s.created DESC, s.rowid DESC
             LIMIT 1
             """,
-            (project_id,),
+            (project_id, json.dumps(excluded)),
         )
         if rows:
             await db.commit()
@@ -246,6 +251,7 @@ async def delete_session(session_id: str) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM context_summaries WHERE session_id = ?", (session_id,))
         await db.execute("DELETE FROM child_turns WHERE parent_id = ?", (session_id,))
+        await db.execute("DELETE FROM run_checkpoints WHERE session_id = ?", (session_id,))
         await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         await db.execute("DELETE FROM events WHERE session_id = ?", (session_id,))
         await db.commit()

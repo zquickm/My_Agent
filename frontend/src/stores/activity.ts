@@ -1,11 +1,12 @@
 import type { ChatEvent } from '../api/chat'
 
-export type Status = 'running' | 'completed' | 'error' | 'timeout' | 'interrupted'
+export type Status = 'pending' | 'skipped' | 'running' | 'completed' | 'error' | 'timeout' | 'interrupted'
 export interface Activity {
   seq: number
   kind: 'tool' | 'skill' | 'agent'
   name: string
   callId: string
+  operationId?: string
   args: Record<string, unknown>
   output: string
   error?: string
@@ -22,6 +23,7 @@ export interface Activity {
 }
 
 export type Part =
+  | { kind: 'steer'; seq: number; text: string }
   | { kind: 'text'; seq: number; text: string }
   | { kind: 'group'; seq: number; items: Activity[] }
 
@@ -42,7 +44,7 @@ function complete(item: Activity, status: Status, ts: number) {
   item.status = status
   item.end ??= ts
   for (const child of item.children) {
-    if (child.status === 'running') complete(child, 'interrupted', ts)
+    if (child.status === 'running' || child.status === 'pending') complete(child, 'interrupted', ts)
   }
 }
 
@@ -69,7 +71,9 @@ function start(items: Activity[], ev: ChatEvent) {
     : agent ? String(args.role ?? (tool === 'send_message' ? '追加任务' : 'general-purpose')) : tool
   items.push({
     seq: ev.seq, kind: skill ? 'skill' : agent ? 'agent' : 'tool', name, args,
-    start: ev.ts, status: 'running', output: '', children: [],
+    start: ev.ts, output: '', children: [],
+    operationId: typeof p.operation_id === 'string' ? p.operation_id : undefined,
+    status: p.operation_id && !ev.type.startsWith('subagent_') ? 'pending' : 'running',
     description: String(p.description ?? ''), version: p.version ? String(p.version) : undefined,
     callId: manual ? 'manual' : String(p.call_id),
   })
@@ -80,11 +84,11 @@ function result(items: Activity[], ev: ChatEvent) {
   const manual = ev.type === 'skill_end'
   const callId = manual ? 'manual' : String(p.call_id)
   const output = String(p.output ?? p.message ?? '')
-  if (p.status === 'interrupted') {
-    const item = items.find(a => a.callId === callId && a.status === 'running')
+  const item = items.find(a => a.callId === callId && (a.status === 'running' || a.status === 'pending'))
+  if (p.status === 'interrupted' || p.status === 'skipped') {
     if (item) {
-      item.output = output
-      complete(item, 'interrupted', ev.ts)
+      item.output = p.status === 'skipped' ? '收到补充指令，本次调用未执行。' : output
+      complete(item, p.status, ev.ts)
     }
     return
   }
@@ -98,7 +102,6 @@ function result(items: Activity[], ev: ChatEvent) {
     }
     return
   }
-  const item = items.find(a => a.callId === callId && a.status === 'running')
   if (!item) return
   if (item.kind === 'agent') {
     const data = object(output)
@@ -121,7 +124,16 @@ function result(items: Activity[], ev: ChatEvent) {
 // 历史重放和实时推送走同一条投影路径。工具编号只在各自的子任务中配对。
 export function foldPart(parts: Part[], ev: ChatEvent) {
   const p = ev.payload
-  if (ev.type === 'text_delta') {
+  if (ev.type === 'operation_start') {
+    const item = activities(parts).find(a => a.operationId === p.operation_id && a.status === 'pending')
+    if (item) {
+      item.status = 'running'
+      item.start = ev.ts
+    }
+  } else if (ev.type === 'user_steer') {
+    const prefix = p.skill && !p.skill_command ? '/' + p.skill + ' ' : ''
+    parts.push({ kind: 'steer', seq: ev.seq, text: prefix + String(p.content ?? '') })
+  } else if (ev.type === 'text_delta') {
     const last = parts.at(-1)
     const text = String(p.content ?? '')
     if (last?.kind === 'text') last.text += text
@@ -152,6 +164,6 @@ export function foldPart(parts: Part[], ev: ChatEvent) {
 
 export function finishParts(parts: Part[], ts: number, failed = false) {
   for (const item of activities(parts)) {
-    if (item.status === 'running') complete(item, failed ? 'error' : 'interrupted', ts)
+    if (item.status === 'running' || item.status === 'pending') complete(item, failed ? 'error' : 'interrupted', ts)
   }
 }

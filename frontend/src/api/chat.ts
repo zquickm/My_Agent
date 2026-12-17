@@ -88,37 +88,33 @@ export async function fetchModels(): Promise<ModelCatalog> {
   return (await request('/api/models')).json()
 }
 
-export async function streamChat(
-  sessionId: string,
-  content: string,
-  onEvent: (ev: ChatEvent) => void,
-  model: string,
-  reasoningEffort: string | null,
-  skill?: string,
-): Promise<void> {
-  const resp = await request('/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, content, skill, model, reasoning_effort: reasoningEffort }),
-  })
-  if (!resp.body) throw new Error('服务端未返回聊天流')
+export interface RunState {
+  run_id: string | null
+  owner: string
+  revision: number
+  status: 'idle' | 'running' | 'pausing' | 'paused'
+  freeze_seq: number | null
+  open: boolean
+  problem: string
+  queue: { id: string; content: string; skill?: string; queue: 'turn' | 'step' }[]
+}
 
-  const reader = resp.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let idx: number
-    while ((idx = buffer.indexOf('\n\n')) !== -1) {
-      const frame = buffer.slice(0, idx)
-      buffer = buffer.slice(idx + 2)
-      const line = frame.trim()
-      if (!line.startsWith('data:')) continue
-      onEvent(JSON.parse(line.slice(5).trim()) as ChatEvent)
-    }
-  }
+export type Control = 'pause' | 'resume' | 'steer' | 'remove'
+
+async function postRun(path: string, body: object): Promise<RunState> {
+  return (await request(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })).json()
+}
+
+export function submitRun(session_id: string, content: string, model: string,
+  reasoning_effort: string | null, skill?: string) {
+  return postRun('/api/runs', { session_id, content, skill, model, reasoning_effort })
+}
+
+export function controlRun(id: string, owner: string, action: Control, seq: number, message_id?: string) {
+  return postRun('/api/sessions/' + encodeURIComponent(id) + '/control', { owner, action, seq, message_id })
 }
 
 export async function loadHistory(sessionId: string): Promise<ChatEvent[]> {

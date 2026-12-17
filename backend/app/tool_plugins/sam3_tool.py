@@ -11,7 +11,9 @@ from pydantic import BaseModel, Field
 from app.config import BASE_DIR
 
 NAME = "sam3_segment"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
+# 在占用工具线程前排队，独立运行时仍由模块内的锁保护处理器。
+EXCLUSIVE_RESOURCE = "sam3_processor"
 DESCRIPTION = (
     "按简短英文提示词分割 backend/uploads 中的图片，"
     "返回实例数量、掩膜和预览图的文件路径"

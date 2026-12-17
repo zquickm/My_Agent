@@ -1,12 +1,13 @@
 import { readUsage, type ContextUsage } from './context'
-import { computed, ref } from 'vue'
+import { computed, ref, reactive, onScopeDispose } from 'vue'
+import { Timeline } from './timeline'
 import { resolveSelection, restoreSelection, type Selection } from './models'
 import { fetchModels, type ModelCatalog } from '../api/chat'
 import { defineStore } from 'pinia'
 import { finishParts, foldPart, type Part } from './activity'
 import {
-  ApiError, createSession, deleteSession, fetchProjects, fetchSessions, interruptAgent,
-  loadHistory, pickProject, setSessionPinned, streamChat,
+  createSession, deleteSession, fetchProjects, fetchSessions, interruptAgent,
+  loadHistory, pickProject, setSessionPinned, submitRun, controlRun, type Control, type RunState,
   type ChatEvent, type ProjectInfo, type SessionInfo,
 } from '../api/chat'
 
@@ -27,10 +28,86 @@ export const useChatStore = defineStore('chat', () => {
   const contextUsage = ref<ContextUsage>()
   const nodes = ref<ChatNode[]>([])
   const busy = ref(false)
-  const activeRunId = ref<string>()
-  const stopping = ref(false)
+  const states = reactive(new Map<string, RunState>())
+  const drafts = reactive(new Map<string, { text: string; skill?: string }>())
+  const unread = reactive(new Set<string>())
+  const pendingPause = reactive(new Map<string, number | null>())
+  const commands = new Map<string, Promise<void>>()
+  const stoppingIds = reactive(new Set<string>())
+  let timeline = new Timeline()
+  let source: EventSource | undefined
+  const disconnected = ref(false)
+  onScopeDispose(() => source?.close())
   const error = ref('')
   const sessionId = ref(localStorage.getItem('my_agent_session') ?? '')
+  const current = computed(() => states.get(sessionId.value))
+  const activeRunId = computed(() => current.value?.run_id)
+  const stopping = computed(() => stoppingIds.has(sessionId.value))
+  const draft = computed(() => {
+    const id = sessionId.value
+    if (!drafts.has(id)) drafts.set(id, { text: '' })
+    return drafts.get(id)!
+  })
+  const paused = computed(() => pendingPause.has(sessionId.value)
+    ? pendingPause.get(sessionId.value) !== null
+    : current.value?.status === 'pausing' || current.value?.status === 'paused')
+
+  function render() {
+    const id = sessionId.value
+    const limit = pendingPause.has(id) ? pendingPause.get(id) : current.value?.freeze_seq
+    timeline.render(limit ?? null, fold)
+  }
+
+  function update(id: string, state: RunState) {
+    const previous = states.get(id)
+    if (previous && state.revision <= previous.revision) return
+    states.set(id, state)
+    if (previous?.run_id && previous.run_id !== state.run_id) {
+      stoppingIds.delete(id)
+      if (id !== sessionId.value) unread.add(id)
+      void refreshSessions()
+    }
+    if (sessionId.value === id) {
+      if (state.problem) error.value = state.problem
+      render()
+    }
+  }
+
+  let listVersion = 0
+  async function refreshSessions() {
+    const version = ++listVersion
+    const all = await fetchSessions().catch(() => null)
+    if (all && version === listVersion) sessions.value = all
+  }
+
+  function connect() {
+    source?.close()
+    source = new EventSource('/api/events')
+    source.onerror = () => { disconnected.value = true }
+    source.onmessage = ({ data }) => {
+      const packet = JSON.parse(data)
+      if (packet.snapshot) {
+        disconnected.value = false
+        states.clear()
+        stoppingIds.clear()
+        for (const [id, state] of Object.entries<RunState>(packet.snapshot)) states.set(id, state)
+        // 每次连接先订阅再读取历史，补齐断开期间遗漏的事件。
+        void refreshSessions()
+        void replay(sessionId.value).catch(showError)
+        return
+      }
+      const id = packet.session
+      if (packet.state) update(id, packet.state)
+      if (packet.event) {
+        if (packet.event.type === 'user_message') void refreshSessions()
+        if (id === sessionId.value) {
+          timeline.receive(packet.event)
+          render()
+        }
+      }
+    }
+  }
+
   const projectId = ref(Number(localStorage.getItem('my_agent_project')) || 1)
   const sessions = ref<SessionInfo[]>([])
   const catalog = ref<ModelCatalog>({ default_model: '', models: [] })
@@ -134,6 +211,10 @@ export const useChatStore = defineStore('chat', () => {
     error.value = ''
   }
 
+  function showError(e: unknown) {
+    error.value = e instanceof Error ? e.message : String(e)
+  }
+
   async function perform(action: () => Promise<void>) {
     if (busy.value) return
     busy.value = true
@@ -152,14 +233,24 @@ export const useChatStore = defineStore('chat', () => {
     localStorage.setItem('my_agent_project', String(id))
   }
 
-  async function selectSession(id: string) {
+  async function replay(id: string) {
+    const target = timeline = new Timeline()
     const history = id ? await loadHistory(id) : []
-    sessionId.value = id
-    localStorage.setItem('my_agent_session', id)
+    if (target !== timeline) return
     resetView()
     restoreModel(id, history)
-    for (const event of history) fold(event)
-    finish()
+    target.hydrate(history)
+    render()
+    if (!activeRunId.value && !paused.value) finish()
+    if (current.value?.problem) error.value = current.value.problem
+  }
+
+  async function selectSession(id: string) {
+    sessionId.value = id
+    unread.delete(id)
+    localStorage.setItem('my_agent_session', id)
+    resetView()
+    await replay(id)
   }
 
   function init() {
@@ -172,7 +263,10 @@ export const useChatStore = defineStore('chat', () => {
       const project = allProjects.find(item => item.id === projectId.value) ?? allProjects[0]
       selectProject(session?.project_id ?? project?.id ?? 1)
       restoreExpandedProjects()
-      await selectSession(session?.session_id ?? '')
+      // 初次载入要先知道冻结位置，避免刷新时短暂显示暂停后的内容。
+      sessionId.value = session?.session_id ?? ''
+      localStorage.setItem('my_agent_session', sessionId.value)
+      connect()
     })
   }
 
@@ -213,16 +307,14 @@ export const useChatStore = defineStore('chat', () => {
 
   async function openNewSession(id = projectId.value) {
     const session = await createSession(id)
+    listVersion++
     selectProject(id)
     toggleProject(id, true)
     if (sessionId.value === session.session_id) return
     if (!sessions.value.some(item => item.session_id === session.session_id)) {
       sessions.value.unshift(session)
     }
-    restoreModel(session.session_id, [])
-    sessionId.value = session.session_id
-    localStorage.setItem('my_agent_session', session.session_id)
-    resetView()
+    await selectSession(session.session_id)
   }
 
   function newSession(id: number) {
@@ -239,6 +331,10 @@ export const useChatStore = defineStore('chat', () => {
   function removeSession(id: string) {
     return perform(async () => {
       await deleteSession(id)
+      listVersion++
+      drafts.delete(id)
+      states.delete(id)
+      unread.delete(id)
       localStorage.removeItem(draftKey(id))
       sessions.value = sessions.value.filter(item => item.session_id !== id)
       if (sessionId.value === id) await selectSession('')
@@ -246,47 +342,62 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function send(content: string, skill?: string) {
-    if (!content.trim()) return
+    if (!content.trim() || busy.value) return
+    const selection = choice.value
+    const original = draft.value
     return perform(async () => {
-      if (!sessions.value.some(item => item.session_id === sessionId.value)) {
+      if (!sessionId.value) {
         await openNewSession()
+        choice.value = selection
+        localStorage.setItem(draftKey(sessionId.value), JSON.stringify(selection))
       }
       const id = sessionId.value
-      try {
-        const { model, reasoning_effort } = choice.value
-        await streamChat(id, content, ev => {
-          if (ev.type === 'agent_start') {
-            if (typeof ev.payload.run_id === 'string') activeRunId.value = ev.payload.run_id
-            localStorage.removeItem(draftKey(id))
-          } else if (ev.type === 'agent_end') {
-            activeRunId.value = undefined
-            stopping.value = false
-          }
-          fold(ev)
-        }, model, reasoning_effort, skill)
-      } finally {
-        activeRunId.value = undefined
-        stopping.value = false
-        finish()
-        sessions.value = await fetchSessions().catch(() => sessions.value)
-      }
+      const state = await submitRun(id, content, selection.model, selection.reasoning_effort, skill)
+      update(id, state)
+      original.text = ''
+      original.skill = undefined
     })
   }
 
+  function control(action: Control, messageId?: string) {
+    const id = sessionId.value
+    const owner = current.value?.owner
+    if (!owner) return
+    const seq = timeline.renderedSeq
+    const toggle = action === 'pause' || action === 'resume'
+    if (toggle) {
+      // 先切换本地展示，再按点击顺序提交指令，避免较晚返回的暂停覆盖恢复。
+      pendingPause.set(id, action === 'pause' ? seq : null)
+      render()
+    }
+    const previous = commands.get(id) ?? Promise.resolve()
+    const job = previous.then(async () => {
+      try {
+        update(id, await controlRun(id, owner, action, seq, messageId))
+      } catch (e) {
+        if (sessionId.value === id) showError(e)
+        if (toggle) connect()
+      }
+    }).finally(() => {
+      if (commands.get(id) !== job) return
+      commands.delete(id)
+      pendingPause.delete(id)
+      if (id === sessionId.value) render()
+    })
+    commands.set(id, job)
+    return job
+  }
+
   async function stop() {
+    const id = sessionId.value
     const runId = activeRunId.value
     if (!runId || stopping.value) return
-    stopping.value = true
-    error.value = ''
+    stoppingIds.add(id)
     try {
-      await interruptAgent(sessionId.value, 'main', runId)
+      await interruptAgent(id, 'main', runId)
     } catch (e) {
-      // 任务刚自然结束时后端会返回 409，等待流尾的 agent_end 收尾即可。
-      if (e instanceof ApiError && e.status === 409) return
-      if (activeRunId.value === runId) {
-        stopping.value = false
-        error.value = '停止请求失败：' + (e instanceof Error ? e.message : String(e))
-      }
+      stoppingIds.delete(id)
+      if (id === sessionId.value) showError(e)
     }
   }
 
@@ -295,6 +406,6 @@ export const useChatStore = defineStore('chat', () => {
     nodes, busy, activeRunId, stopping, error,
     sessionId, sessions, projects, projectId, projectSessions,
     expandedProjects, init, addProject, toggleProject, switchSession, newSession, togglePinned, removeSession,
-    send, stop,
+    send, stop, control, paused, current, states, unread, draft, disconnected,
   }
 })
