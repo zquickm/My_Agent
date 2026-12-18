@@ -189,7 +189,7 @@ class Delegation(Fixture, unittest.TestCase):
     def test_manual_skill_before_model_and_stable_prefix(self):
         self.configure()
         requests = []
-        body = "仅本轮使用的私有技能正文"
+        body = "跨轮恢复但不写入公开事件的技能正文"
 
         async def simulate(messages, schemas, **kwargs):
             requests.append((messages, schemas))
@@ -210,7 +210,7 @@ class Delegation(Fixture, unittest.TestCase):
                 self.assertNotIn(body, response.text)
             history = client.get(f"/api/sessions/{sid}/events").json()
             self.assertNotIn(body, json.dumps(history, ensure_ascii=False))
-            read.assert_awaited_once()
+            self.assertEqual(read.await_count, 1)
 
         self.assertEqual(len(requests), 4)
         first, manual, retry, following = [messages for messages, _ in requests]
@@ -221,7 +221,8 @@ class Delegation(Fixture, unittest.TestCase):
         self.assertEqual(retry[:len(manual)], manual)
         self.assertEqual(retry[-1]["tool_call_id"], "repeat")
         self.assertEqual(sum(m["content"].count(body) for m in retry), 1)
-        self.assertFalse(any(body in m["content"] for m in following))
+        self.assertEqual(following[:len(retry)], retry)
+        self.assertEqual(sum(m["content"].count(body) for m in following), 1)
         self.assertTrue(all(schemas == requests[0][1] for _, schemas in requests))
         self.assertIn("load_skill", {s["function"]["name"] for s in requests[0][1]})
         starts = [e["payload"] for e in history if e["type"] in {"skill_start", "tool_call"}]

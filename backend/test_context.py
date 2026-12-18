@@ -80,29 +80,30 @@ class History(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_skill_survives_compaction_without_double_counting(self):
         ctx = await self.context()
-        await self.log.append("skill_start", name="检查", call_id="manual")
-        await self.log.append("skill_end", name="检查", call_id="manual", failed=False)
+        await ctx.load({"检查": SimpleNamespace(version="一")})
         body = "本轮私有指令" * 120
-        messages, count = await ctx.prepare_request({"manual": body})
+        await self.log.append("skill_start", name="检查", call_id="manual")
+        await self.log.append("skill_end", name="检查", call_id="manual", failed=False, skill_body=body)
+        messages, count = await ctx.prepare_request()
         self.assertIn("第一版摘要", messages[1]["content"])
         self.assertEqual(messages[0]["content"], "提示")
         self.assertTrue(messages[-1]["content"].startswith("当前任务"))
         self.assertEqual(messages[-1]["content"].count(body), 1)
         self.assertEqual(count.tokens, sum(count.breakdown.values()))
         self.assertGreaterEqual(count.breakdown["skills"], estimate_text(body))
-        self.assertEqual(ctx.build({"manual": body})[0], messages)
+        self.assertEqual(ctx.build()[0], messages)
         self.assertNotIn(body, json.dumps(self.summary.await_args.args[0], ensure_ascii=False))
-        self.assertEqual(ctx.build({})[0][-1]["content"], "当前任务")
+        self.assertEqual(self.log.events[-4].payload["content"], "当前任务")
 
     async def test_delayed_application_and_restart(self):
         ctx = await self.context(compact=1400)
-        before, count = await ctx.prepare_request({})
+        before, count = await ctx.prepare_request()
         self.assertGreater(count.tokens, ctx.budget.precompact)
-        self.assertEqual(compression_end(ctx.history, 100), 6)
+        self.assertEqual(compression_end(ctx.view, 100, ctx.schemas, ctx.model, ctx.effort), 6)
         await ctx.pending
         self.assertIsNotNone(await store.latest_summary(self.log.scope, "ready"))
         self.assertIsNone(await store.latest_summary(self.log.scope, "applied"))
-        self.assertEqual((await ctx.prepare_request({}))[0], before)
+        self.assertEqual((await ctx.prepare_request())[0], before)
         messages = self.summary.await_args.args[0]
         self.assertEqual(messages[-1], {"role": "user", "content": SUMMARY_PROMPT})
         self.assertEqual([m["content"] for m in messages if m["role"] == "tool"], ["完整结果早期"])
@@ -110,12 +111,13 @@ class History(Fixture, unittest.IsolatedAsyncioTestCase):
         for private in ("内部内容", "最近", "当前任务"):
             self.assertNotIn(private, json.dumps(messages[:-1], ensure_ascii=False))
 
-        await self.log.append("tool_call", call_id="x", name="load_skill", arguments={})
-        await self.log.append("tool_result", call_id="x", name="load_skill", output="已加载")
+        body = "技能正文" * 300
+        await self.log.append("tool_call", call_id="x", name="load_skill", arguments={"name": "检查"})
+        await self.log.append("tool_result", call_id="x", name="load_skill", output="已加载", skill_body=body)
         events = await store.load_events("chat")
         restarted = await self.context(SessionLog("chat", events), compact=1400)
-        body = "技能正文" * 300
-        after, count = await restarted.prepare_request({"x": body})
+        await restarted.load({"检查": SimpleNamespace(version="一")})
+        after, count = await restarted.prepare_request()
         self.assertIn("第一版摘要", after[1]["content"])
         self.assertTrue(after[2]["content"].startswith("最近"))
         self.assertEqual([m["content"] for m in after if m["role"] == "tool"], ["完整结果最近", body])
@@ -137,10 +139,10 @@ class History(Fixture, unittest.IsolatedAsyncioTestCase):
 
         self.summary.side_effect = delayed
         ctx = await self.context(compact=1400)
-        await ctx.prepare_request({})
+        await ctx.prepare_request()
         await asyncio.wait_for(started.wait(), 2)
         await self.log.append("text_delta", content="正在执行" * 250)
-        waiting = asyncio.create_task(ctx.prepare_request({}))
+        waiting = asyncio.create_task(ctx.prepare_request())
         await asyncio.sleep(0)
         self.assertFalse(waiting.done())
         release.set()
@@ -152,7 +154,7 @@ class History(Fixture, unittest.IsolatedAsyncioTestCase):
         self.summary.side_effect = None
         self.summary.return_value = "第二版摘要", None
         next_ctx = await self.context()
-        result, _ = await next_ctx.prepare_request({})
+        result, _ = await next_ctx.prepare_request()
         self.assertIn("第二版摘要", result[1]["content"])
         transcript = json.dumps(self.summary.await_args.args[0][:-1], ensure_ascii=False)
         self.assertIn("候选摘要", transcript)
@@ -164,43 +166,43 @@ class History(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_candidate_replaced_and_applied_invalidated(self):
         ctx = await self.context(compact=1400)
-        await ctx.prepare_request({})
+        await ctx.prepare_request()
         await ctx.pending
         self.log.events[0].payload["content"] += "改变"
         self.summary.return_value = "新版", None
         ctx = await self.context()
-        messages, _ = await ctx.prepare_request({})
+        messages, _ = await ctx.prepare_request()
         self.assertIn("新版", messages[1]["content"])
         self.assertEqual(self.summary.await_count, 2)
         self.log.events[0].payload["content"] = "再改"
         restored = await self.context()
         self.assertIsNone(restored.previous)
-        self.assertEqual(restored.prefix[1]["content"], "再改")
+        self.assertEqual(restored.build()[0][1]["content"], "再改")
 
     async def test_failure_is_bounded_and_hard_limit_stops(self):
         self.summary.side_effect = TimeoutError()
         ctx = await self.context()
         with self.assertLogs("app", level="WARNING"):
-            messages, count = await ctx.prepare_request({})
-            await ctx.prepare_request({})
+            messages, count = await ctx.prepare_request()
+            await ctx.prepare_request()
         self.assertTrue(messages[1]["content"].startswith("早期"))
         self.assertGreater(count.tokens, ctx.budget.window)
         self.assertEqual(self.summary.await_count, 2)
         with self.assertRaises(llm.TurnError):
-            await ctx.check_tools(4999, [llm.ToolCall("x", "读取", {})], {})
+            await ctx.check_tools(4999, [llm.ToolCall("x", "读取", {})])
         await self.log.append("text_delta", content="超" * 8000)
         with self.assertRaisesRegex(llm.TurnError, "安全容量"):
-            await ctx.prepare_request({})
+            await ctx.prepare_request()
         self.assertIsNone(await store.latest_summary(self.log.scope, "applied"))
 
     async def test_tool_budget_waits_for_savings_before_execution(self):
         ctx = await self.context()
         ctx.budget = Budget(600, 300, 500, 100, 4500)
-        await ctx.check_tools(ctx.build({})[1].tokens, [llm.ToolCall("x", "读取", {})], {})
+        await ctx.check_tools(ctx.build()[1].tokens, [llm.ToolCall("x", "读取", {})])
         self.assertIsNotNone(ctx.previous)
         self.assertEqual(self.summary.await_count, 1)
         with self.assertRaises(llm.TurnError):
-            await ctx.check_tools(800, [llm.ToolCall("x", "读取", {})], {})
+            await ctx.check_tools(800, [llm.ToolCall("x", "读取", {})])
 
     async def test_whole_turn_overflow_and_temporary_summary(self):
         log = SessionLog("child", self.log.events[:12], child=True)
@@ -209,9 +211,9 @@ class History(Fixture, unittest.IsolatedAsyncioTestCase):
         await log.append("agent_end")
         await log.append("user_message", content="进行中")
         ctx = await self.context(log)
-        self.assertEqual(compression_end(ctx.history, 350), 6)
-        self.assertEqual(compression_end(ctx.history, 100), 12)
-        messages, _ = await ctx.prepare_request({})
+        self.assertEqual(compression_end(ctx.view, 350, ctx.schemas, ctx.model, ctx.effort), 6)
+        self.assertEqual(compression_end(ctx.view, 100, ctx.schemas, ctx.model, ctx.effort), 12)
+        messages, _ = await ctx.prepare_request()
         self.assertIn("第一版摘要", messages[1]["content"])
         self.assertIsNone(await store.latest_summary(log.scope, "applied"))
         self.assertIsNone(await store.latest_summary(log.scope, "ready"))
@@ -283,7 +285,7 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
         for effort in ("max", "off"):
             with self.subTest(effort=effort):
                 ctx = await self.context(effort)
-                messages, _ = ctx.build({})
+                messages, _ = ctx.build()
                 with patch.object(llm.client.chat.completions, "create", AsyncMock(return_value=chunks())) as create:
                     async for _ in real_stream(messages, ctx.schemas, model=ctx.model, reasoning_effort=effort):
                         pass
@@ -314,7 +316,7 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = await self.context()
                 with patch.object(tools, "execute", AsyncMock()) as execute:
-                    await ctx.prepare_request({})
+                    await ctx.prepare_request()
                 execute.assert_not_awaited()
                 self.create.assert_awaited_once()
                 self.assertEqual(ctx.previous["summary"], "## 进展\n已验证缓存")
@@ -326,7 +328,7 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
         ]
         ctx = await self.context()
         with patch.object(tools, "execute", AsyncMock()) as execute, self.assertLogs("app", level="WARNING"):
-            messages, _ = await ctx.prepare_request({})
+            messages, _ = await ctx.prepare_request()
         execute.assert_not_awaited()
         self.assertIn("降级后摘要", messages[1]["content"])
         self.assertEqual(self.create.await_count, 2)
@@ -343,7 +345,7 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
             self.create.side_effect = [bad, self.response("精简版")]
             ctx = await self.context()
             with self.assertLogs("app", level="WARNING"):
-                await ctx.prepare_request({})
+                await ctx.prepare_request()
             self.assertEqual(ctx.previous["summary"], "精简版")
             self.assertEqual(self.create.await_count, 2)
             self.assertNotIn("tools", self.create.await_args.kwargs)
@@ -351,8 +353,11 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
 
     async def test_framed_summary_must_save_at_least_one_estimated_token(self):
         ctx = await self.context()
-        snapshot = Snapshot.capture(ctx.log.scope, ctx.history, None, 6, ctx.model, True,
-                                    system=ctx.system, schemas=ctx.schemas, effort=ctx.effort)
+        end = ctx.view.blocks[0].end_seq
+        with self.assertRaises(ValueError):
+            ctx.view.prefix_until(end + 1)
+        snapshot = Snapshot.capture(ctx.log.scope, ctx.history, None, end, ctx.model, True,
+                                    view=ctx.view, schemas=ctx.schemas, effort=ctx.effort)
         size = len(encode([{"role": "user", "content": SUMMARY_PREFIX + "交接摘要"}]))
         tokens = (size + 3) // 4
         with self.assertRaises(llm.InvalidSummary):
@@ -377,7 +382,7 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(ctx.pending, return_exceptions=True)
                 self.create.assert_awaited_once()
                 ctx.schemas[0]["function"]["name"] = "工具已更新"
-                await ctx.prepare_request({})
+                await ctx.prepare_request()
                 if getattr(error, "status_code", None) == 429:
                     sleep.assert_awaited_once_with(3)
                 else:
@@ -391,10 +396,10 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
             self.create.reset_mock()
             self.create.side_effect = error
             ctx = await self.context()
-            original = ctx.build({})[0]
+            original = ctx.build()[0]
             with self.assertLogs("app", level="WARNING"):
                 for _ in range(2):
-                    self.assertEqual((await ctx.prepare_request({}))[0], original)
+                    self.assertEqual((await ctx.prepare_request())[0], original)
             self.create.assert_awaited_once()
             self.assertIsNone(ctx.previous)
 
@@ -412,7 +417,7 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         with self.assertLogs("app", level="WARNING"), patch("asyncio.sleep", wait_for_cancel):
-            task = asyncio.create_task(ctx.prepare_request({}))
+            task = asyncio.create_task(ctx.prepare_request())
             await asyncio.wait_for(waiting.wait(), 2)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -423,17 +428,17 @@ class SummaryProtocol(unittest.IsolatedAsyncioTestCase):
     async def test_different_failures_share_one_retry(self):
         self.create.side_effect = [self.response("部分输出", "length"), self.http_error(503)]
         ctx = await self.context()
-        original = ctx.build({})[0]
+        original = ctx.build()[0]
         with self.assertLogs("app", level="WARNING"):
             for _ in range(2):
-                self.assertEqual((await ctx.prepare_request({}))[0], original)
+                self.assertEqual((await ctx.prepare_request())[0], original)
         self.assertEqual(self.create.await_count, 2)
         self.assertIsNone(ctx.previous)
 
     async def test_explicit_other_model_never_receives_private_prefix(self):
         ctx = await self.context()
         with patch.object(models.catalog.compaction, "summary_model", "deepseek-flash"):
-            await ctx.prepare_request({})
+            await ctx.prepare_request()
         params = self.create.await_args.kwargs
         self.assertEqual(params["model"], "deepseek-flash")
         self.assertNotIn("tools", params)

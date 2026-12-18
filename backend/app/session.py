@@ -110,7 +110,10 @@ class SessionLog:
         if type_ == "agent_end":
             reasoning = None if payload.get("status") == "interrupted" else self.final_reasoning
             self.final_reasoning = None
+        skill_body = payload.pop("skill_body", None)
+        memory_update = payload.pop("memory_update", None)
         ev = Event(type=type_, agent=agent, payload=payload, seq=self._seq,
+                   skill_body=skill_body, memory_update=memory_update,
                    token_anchor=self.token_anchor if type_ == "agent_end" else None,
                    reasoning_content=reasoning, context_scope=self.context_scope if reasoning is not None else None)
         self._seq += 1
@@ -161,6 +164,10 @@ class SessionLog:
     @property
     def events(self) -> list[Event]:
         return list(self._events)
+
+    def events_from(self, offset: int) -> list[Event]:
+        """每个推理步骤只复制当前轮的事件。"""
+        return self._events[offset:]
 
     @property
     def size(self) -> int:

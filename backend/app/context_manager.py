@@ -6,10 +6,13 @@ from dataclasses import dataclass
 
 from app import llm, models, store, tools
 from app.agent_manager import MAX_REPORT_CHARS
-from app.compaction import Snapshot, SummaryJob, compactions, history_prefix, history_version, retry_delay
+from app.compaction import Snapshot, SummaryJob, compactions, history_version, retry_delay
 from app.events import Event
-from app.session import SessionLog, to_llm_messages
-from app.token_counter import Measurement, TokenCounter, Usage, encode, estimate_text
+from app.session import SessionLog
+from app.message_builder import ContextView, MessageBuilder, project_index, turn_start
+from app.memory import skills
+from app.memory.manager import Memory
+from app.token_counter import Measurement, TokenCounter, Usage, encode
 
 logger = logging.getLogger(__name__)
 
@@ -37,31 +40,21 @@ class Budget:
                    min(policy.keep_max_tokens, int(trigger * policy.keep_ratio)), hard)
 
 
-def turn_start(event: Event) -> bool:
-    # 旧会话没有显式边界，只有这类历史才需要从用户输入推断。
-    return event.type == "turn_start" or (event.type == "user_message" and not event.payload.get("run_id"))
-
-
-def compression_end(history: list[Event], keep: int) -> int:
-    """仅考虑当前用户消息之前的历史。完整保留最近一轮，再按预算逆序扩展。"""
-    starts = [i for i, event in enumerate(history) if turn_start(event)]
-    boundary = len(history)
+def compression_end(view: ContextView, keep: int, schemas: list[dict], model: str, effort: str | None) -> int:
+    """用实际投影的消息计量，至少保留最近一个完整轮次。"""
     remaining = keep
     extra = int(keep * models.catalog.compaction.keep_overflow_ratio)
     protected = False
-    for start in reversed(starts):
-        turn = history[start:boundary]
-        if not any(e.type == "agent_end" for e in turn):
-            # 分支继承的运行中任务不消耗近期已完成轮次的额度。
-            boundary = start
+    for block in reversed(view.blocks):
+        if not block.completed:
             continue
-        cost = (len(encode(to_llm_messages(turn))) + 3) // 4
+        prepared, _ = llm.prepare_messages(list(block.messages), schemas, model, effort)
+        cost = (len(encode(prepared)) + 3) // 4
         if protected and (remaining <= 0 or cost > remaining + extra):
-            break
+            return block.end_seq
         remaining -= cost
         protected = True
-        boundary = start
-    return history[boundary - 1].seq if starts and boundary else 0
+    return view.base.end_seq
 
 
 class ContextManager:
@@ -83,84 +76,120 @@ class ContextManager:
                            if turn_start(events[i])), 0)
         self.history = events[:self.start]
         self.cutoff: int | None = None
-        self.prefix: list[dict] = []
+        self.memory = Memory()
+        self.snapshot: dict = {}
+        self.builder = MessageBuilder({}, child=log.child)
+        self.view: ContextView
 
     @property
     def pending(self) -> asyncio.Task[dict] | None:
         return self.job.task if self.job else None
 
-    async def load(self):
-        if self.budget and self.history and not self.log.temporary:
-            key = self.log.scope
+    async def load(self, catalog=None):
+        events = self.log.events
+        key = self.log.scope
+        if not self.log.child:
+            try:
+                await self.memory.load()
+            except (OSError, ValueError):
+                logger.warning("项目记忆不可用，本轮跳过同步")
+        if catalog:
+            self.builder.permitted = set(catalog)
+            # 分支只能恢复自己的技能，不能继承父智能体的私有正文。
+            own = [e for e in events if not self.log.child or e.agent == self.log.session_id]
+            self.builder.bodies = await skills.restore(own, catalog)
+        if self.history and not self.log.temporary:
             self.previous = await store.latest_summary(key, "applied")
-            if self.previous and not self.matches_history(self.previous):
-                await store.invalidate_summaries(key)
-                self.previous = None
             self.job = compactions.jobs.get(key)
             if self.pending is None:
                 self.ready = await store.latest_summary(key, "ready")
+        await self.load_snapshot()
+        await self.sync_index(events)
+        self.builder.observe(events)
+        if self.previous and not self.matches_history(self.previous):
+            await self.invalidate()
+        else:
+            self.rebuild_prefix()
+
+    async def invalidate(self):
+        # 原始事件仍在，撤销或版本不匹配时可以从初始快照重新投影。
+        await compactions.cancel(*self.log.scope)
+        if not self.log.temporary:
+            await store.invalidate_summaries(self.log.scope)
+        self.job = self.ready = self.previous = self.cutoff = None
+        await self.load_snapshot()
         self.rebuild_prefix()
+
+    async def on_delete(self, event: Event):
+        self.builder.observe([event])
+        if self.previous or self.job or self.ready:
+            await self.invalidate()
+        else:
+            self.rebuild_prefix()
+
+    async def new_snapshot(self, index: dict, record: dict | None) -> dict:
+        project = self.memory.project
+        agents = await project.run(project.agents) if project else ""
+        return dict(agents=agents, index=index, instructions=record["instructions"] if record else [])
+
+    async def load_snapshot(self):
+        if self.log.child or self.log.temporary:
+            self.snapshot = await self.new_snapshot({}, self.previous)
+            return
+        end = self.previous["end_seq"] if self.previous else 0
+        saved = await store.memory_snapshot(self.log.scope, end)
+        if saved is None:
+            initial = await self.new_snapshot(self.memory.index(), self.previous)
+            saved = await store.memory_snapshot(self.log.scope, end, initial)
+        self.snapshot = saved
+
+    async def sync_index(self, events: list[Event]):
+        """每轮首次请求前同步一次。恢复中途执行的轮次时保留原来已经发送的消息。"""
+        if not self.memory.available or self.log.child or self.log.resuming:
+            return
+        user = next((e for e in events[self.start:] if e.type == "user_message"), None)
+        if not user or user.memory_update is not None:
+            return
+        end = self.previous["end_seq"] if self.previous else 0
+        old = project_index(self.snapshot["index"], events, end)
+        new = self.memory.index()
+        changes = {k: new.get(k) for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+        if changes:
+            await store.bind_memory_update(self.log.session_id, user, changes)
 
     def matches_history(self, record: dict) -> bool:
         end = record["end_seq"]
         return (any(e.seq == end for e in self.history)
-                and record["history_version"] == history_version(self.history, end))
+                and record["history_version"] == history_version(
+                    self.history, end, max(self.builder.revoked.values(), default=0), frozenset(self.builder.bodies)))
 
     def rebuild_prefix(self):
-        end = self.previous["end_seq"] if self.previous else 0
-        self.prefix = history_prefix(self.system, self.previous, [e for e in self.history if e.seq > end])
+        self.view = self.builder.build(self.system, self.snapshot, self.previous, self.history)
 
-    def build(self, skill_outputs: dict[str, str]) -> tuple[list[dict], Measurement]:
-        events = self.log.events[self.start:]
-        current_messages = to_llm_messages(events)
-        # 显式技能属于本轮用户请求，正文只写入发送副本，不伪造模型的工具调用。
-        instructions = ""
-        users = iter(m for m in current_messages if m["role"] == "user")
-        target = None
-        for event in events:
-            if event.type in {"user_message", "user_steer"}:
-                target = next(users)
-            if event.type == "skill_end" and not event.payload.get("failed"):
-                body = skill_outputs.get(event.payload.get("call_id"))
-                if body and target is not None:
-                    instruction = f"\n\n本轮用户指定的技能 {event.payload['name']} 已加载，请遵循以下指令：\n{body}"
-                    instructions += instruction
-                    target["content"] += instruction
-        messages = self.prefix + current_messages
-        categories = []
-        for i, message in enumerate(messages):
-            current = i >= len(self.prefix)
-            call_id = message.get("tool_call_id")
-            if current and call_id in skill_outputs:
-                message["content"] = skill_outputs[call_id]
-                category = "skills"
-            elif i == 0:
-                category = "system"
-            elif message["role"] == "tool":
-                category = "tool_results"
-            else:
-                category = "current_task" if current else "history"
-            categories.append(category)
-
+    def build(self) -> tuple[list[dict], Measurement]:
+        events = self.log.events_from(self.start)
+        current = self.builder.build_turn(events, current=True)
+        messages, categories = self.view.with_current(current)
         prepared, _ = llm.prepare_messages(messages, self.schemas, self.model, self.effort)
         scope = llm.context_scope(self.model) + str(self.effort)
         count = self.counter.measure(scope, self.schemas, prepared, categories)
-        if instructions:
-            # 正文已计入用户消息，只调整分类，不重复计入总量。
-            size = min(count.breakdown["current_task"], estimate_text(instructions))
-            count.breakdown["current_task"] -= size
-            count.breakdown["skills"] = count.breakdown.get("skills", 0) + size
+        for block in (*self.view.blocks, current):
+            if block.explicit_tokens:
+                key = "current_task" if block is current else "history"
+                size = min(count.breakdown.get(key, 0), block.explicit_tokens)
+                count.breakdown[key] -= size
+                count.breakdown["skills"] = count.breakdown.get("skills", 0) + size
         return messages, count
 
     def start_summary(self, *, standalone: bool = False):
         if self.cutoff is None:
-            self.cutoff = compression_end(self.history, self.budget.keep)
+            self.cutoff = compression_end(self.view, self.budget.keep, self.schemas, self.model, self.effort)
         if self.cutoff <= (self.previous["end_seq"] if self.previous else 0):
             return
         if self.pending is None and self.ready is None and not self.failed:
             snapshot = Snapshot.capture(
                 self.log.scope, self.history, self.previous, self.cutoff, self.model, self.log.temporary,
-                system=self.system, schemas=self.schemas, effort=self.effort, standalone=standalone,
+                view=self.view, schemas=self.schemas, effort=self.effort, standalone=standalone,
             )
             self.job = compactions.start(snapshot)
 
@@ -194,24 +223,30 @@ class ContextManager:
             valid = (record["parent_summary_id"] == (self.previous["id"] if self.previous else None)
                      and (self.previous["end_seq"] if self.previous else 0) < record["end_seq"] <= self.cutoff
                      and self.matches_history(record))
+            baseline = None
+            if valid:
+                index = project_index(self.snapshot["index"], self.history, self.view.base.end_seq, record["end_seq"])
+                baseline = await self.new_snapshot(index, record)
             if not self.log.temporary:
-                saved = await store.finish_summary(self.log.scope, record["id"], apply=valid)
+                saved = await store.finish_summary(self.log.scope, record["id"], apply=valid,
+                                                   snapshot=None if self.log.child else baseline)
                 valid = valid and saved
             if valid:
+                self.snapshot = baseline
                 self.previous = record
                 self.rebuild_prefix()
                 return True
         self.failed = True
         return False
 
-    async def prepare_request(self, skill_outputs: dict[str, str]) -> tuple[list[dict], Measurement]:
-        messages, count = self.build(skill_outputs)
+    async def prepare_request(self) -> tuple[list[dict], Measurement]:
+        messages, count = self.build()
         if self.budget:
             if count.tokens >= self.budget.precompact:
                 self.start_summary()
             # 跨轮取回的候选可能只覆盖部分旧历史。必要时再合并一次新增历史。
             while count.tokens >= self.budget.compact and await self.apply():
-                messages, count = self.build(skill_outputs)
+                messages, count = self.build()
             if count.tokens > self.budget.hard:
                 raise llm.TurnError("上下文超过模型安全容量，已保留完整历史。请缩小任务或选择更大窗口的模型。")
             await self.report(count)
@@ -243,7 +278,7 @@ class ContextManager:
                               cache_hit_tokens=usage.cache_hit if usage else None,
                               estimated=usage is None, breakdown=parts)
 
-    async def check_tools(self, tokens: int, calls: list[llm.ToolCall], skill_outputs: dict[str, str]):
+    async def check_tools(self, tokens: int, calls: list[llm.ToolCall]):
         if not self.budget:
             return
         # 先按每个工具的结果上限预警，技能正文等实际内容在下一次发请求前重新计量。
@@ -254,9 +289,9 @@ class ContextManager:
         if tokens + allowance <= self.budget.hard:
             return
         # 到达正式阈值且预估结果放不下时，先等摘要生效，再决定能否执行工具。
-        before = self.build(skill_outputs)[1].tokens
+        before = self.build()[1].tokens
         while tokens >= self.budget.compact and await self.apply():
-            after = self.build(skill_outputs)[1].tokens
+            after = self.build()[1].tokens
             tokens += after - before
             before = after
         if tokens + allowance > self.budget.hard:

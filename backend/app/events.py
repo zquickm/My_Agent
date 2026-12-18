@@ -35,6 +35,8 @@ class Event(BaseModel):
     seq: int = 0               # 在会话日志里的序号，append 时分配
     ts: float = Field(default_factory=time.time)
     # 仅供模型协议恢复，禁止经 SSE、会话接口或调试表示公开。
+    skill_body: str | None = Field(default=None, exclude=True, repr=False)
+    memory_update: dict | None = Field(default=None, exclude=True, repr=False)
     token_anchor: Anchor | None = Field(default=None, exclude=True, repr=False)
     context_scope: str | None = Field(default=None, exclude=True, repr=False)
     reasoning_content: str | None = Field(default=None, exclude=True, repr=False)

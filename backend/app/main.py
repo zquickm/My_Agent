@@ -1,6 +1,7 @@
 """提供聊天流、项目管理、会话操作和扩展清单。"""
 
 import asyncio
+import logging
 import re
 import subprocess
 from collections.abc import AsyncGenerator
@@ -25,6 +26,8 @@ from app.compaction import compactions
 from app.workspace import project_root
 from app.loop import run_turn
 from app.session import SessionLog, finish_on_cancel
+from app.memory.api import router as memory_router
+from app.memory.project import ProjectMemory
 
 
 @asynccontextmanager
@@ -107,6 +110,7 @@ class ChatStream(StreamingResponse):
 
 
 app = FastAPI(title="My_Agent", lifespan=lifespan)
+app.include_router(memory_router)
 
 
 class NewSessionRequest(BaseModel):
@@ -558,10 +562,21 @@ async def rewrite(session_id: str, req: RewriteRequest):
 
             async def replace_and_run():
                 await compactions.cancel(session_id)
+                book = ProjectMemory(await store.project_for_session(session_id))
+                removed = {e.payload["run_id"] for e in events if e.seq >= start and
+                           e.type == "tool_result" and e.payload.get("run_id") and
+                           e.payload.get("name") in {"save_project_memory", "update_project_memory"}
+                           and not e.payload.get("failed")}
                 try:
                     await store.replace_turn(session_id, start, user, content, item.id, events[-1])
                 except ValueError as exc:
                     raise HTTPException(409, str(exc)) from exc
+                if removed:
+                    try:
+                        await book.run(book.review_rewritten, session_id, removed)
+                    except (OSError, ValueError, LookupError):
+                        # 历史已经提交，文件冲突不能阻止前端切换到新时间线。
+                        logging.getLogger(__name__).warning("来源消息已回退，请复核项目记忆")
                 # 新旧事件会复用序号，所有窗口都要先切换到新的时间线。
                 runtime.publish(dict(session=session_id, rewritten=True))
                 rt.next_turn.append(item)

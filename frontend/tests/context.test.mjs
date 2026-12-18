@@ -39,3 +39,9 @@ test('超出软窗口时圆环填满，文字显示实际比例', () => {
   assert.equal(view.extended, true)
   assert.equal(view.fill, 100)
 })
+
+test('有记忆用量时独立展示，旧会话不增加空行', () => {
+  const view = usageView({ ...usage, used_tokens: 100, breakdown: { memory: 20, skills: 80 } }, 'a')
+  assert.equal(view.rows.find(row => row.label === '项目与会话记忆').percent, '20.0%')
+  assert.equal(usageView(usage, 'a').rows.some(row => row.label === '项目与会话记忆'), false)
+})

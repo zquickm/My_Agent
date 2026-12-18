@@ -125,7 +125,9 @@ class AgentManager:
             if isinstance(args, Spawn):
                 history = []
                 if args.mode == "fork":
-                    history = snapshot if snapshot is not None else await store.load_events(self.parent)
+                    source = snapshot if snapshot is not None else await store.load_events(self.parent)
+                    # 分支不复制主会话的私有技能和项目索引，避免经子任务检查点再次落盘。
+                    history = [e.model_copy(update={"skill_body": None, "memory_update": None}) for e in source]
                 result = self._start(uuid4().hex, args.role, args.task, history, mode=args.mode)
             elif isinstance(args, FollowUp):
                 self._check_idle(args.agent_id)

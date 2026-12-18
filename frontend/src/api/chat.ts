@@ -21,6 +21,37 @@ export interface ProjectInfo {
   path: string
 }
 
+export interface MemoryEntry {
+  name: string
+  type: 'user' | 'feedback' | 'project' | 'reference'
+  title: string
+  description: string
+  updated_at: string
+  revision: string
+  pinned: boolean
+  needs_review: boolean
+}
+
+export interface MemoryDetail extends MemoryEntry {
+  content: string
+}
+
+export function projectMemory(id: number) {
+  const base = `/api/projects/${id}/memories`
+  const path = (name: string) => base + '/' + encodeURIComponent(name)
+  return {
+    list: async (): Promise<MemoryEntry[]> => (await request(base)).json(),
+    read: async (name: string): Promise<MemoryDetail> => (await request(path(name))).json(),
+    edit: async (entry: MemoryEntry, changes: Partial<Pick<MemoryDetail, 'title' | 'description' | 'content' | 'pinned' | 'type'>>) =>
+      request(path(entry.name), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...changes, revision: entry.revision }),
+      }),
+    remove: (entry: MemoryEntry) => request(path(entry.name) + '?revision=' + encodeURIComponent(entry.revision),
+      { method: 'DELETE' }),
+  }
+}
+
 export class ApiError extends Error {
   status: number
 

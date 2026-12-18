@@ -1,5 +1,5 @@
 export const categories = {
-  system: '系统提示词', tools: '工具定义', skills: 'Skill 正文',
+  system: '系统提示词', tools: '工具定义', memory: '项目与会话记忆', skills: 'Skill 正文',
   history: '历史对话与摘要', tool_results: '工具结果', current_task: '当前任务',
 }
 
@@ -32,7 +32,9 @@ export function usageView(usage: ContextUsage | undefined, model?: string) {
   // 按累计占比舍入到千分位，再取相邻差值，保证各项显示值合计为 100.0%。
   let cumulative = 0
   let allocated = 0
-  const rows = (Object.keys(categories) as (keyof typeof categories)[]).map(key => {
+  const keys = (Object.keys(categories) as (keyof typeof categories)[])
+    .filter(key => key !== 'memory' || usage.breakdown.memory)
+  const rows = keys.map(key => {
     cumulative += usage.breakdown[key] ?? 0
     const target = usage.used_tokens ? Math.round(cumulative / usage.used_tokens * 1000) : 0
     const percent = ((target - allocated) / 10).toFixed(1) + '%'

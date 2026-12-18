@@ -15,6 +15,7 @@ from app.events import Event, sse
 from app.checkpointer import pending_calls as unpaired, turn_events, unresolved
 from app.session import SessionLog, finish_on_cancel
 from app.context_manager import ContextManager
+from app.memory import manager as memory
 
 LOAD_SKILL = "load_skill"
 InvocationSource = Literal["user", "model", "runtime"]
@@ -47,8 +48,12 @@ def _prepare_turn(
     schemas = [
         schema for schema in tools.openai_schemas()
         if schema["function"]["name"] not in CONTROLS and schema["function"]["name"] != LOAD_SKILL
+        and schema["function"]["name"] not in memory.TOOLS
         and spec.permits(schema["function"]["name"])
     ]
+    if manager:
+        schemas.extend(memory.schemas(spec))
+        system += memory.PROMPT
     if manager and manager.can_delegate:
         schemas.extend(manager.schemas())
         system += (
@@ -82,7 +87,7 @@ def _prepare_turn(
 
 
 class InvocationManager:
-    """每个智能体每轮独立调度，技能正文只在当前轮次内共享。"""
+    """每个智能体每轮独立调度，只复用当前仍有权限的技能。"""
 
     def __init__(self, context: ContextManager, skills: dict[str, plugins.Entry],
                  manager: AgentManager | None):
@@ -90,7 +95,6 @@ class InvocationManager:
         self.skills = skills
         self.manager = manager
         self.allowed = {schema["function"]["name"] for schema in context.schemas}
-        self.skill_outputs: dict[str, str] = {}
         self.loaded: set[str] = set()
 
     def _skill(self, call: llm.ToolCall) -> plugins.Entry | None:
@@ -99,18 +103,18 @@ class InvocationManager:
         name = call.arguments.get("name")
         return self.skills.get(name) if isinstance(name, str) else None
 
-    async def _load_skill(self, call: llm.ToolCall) -> str:
+    async def _load_skill(self, call: llm.ToolCall) -> tuple[str, str]:
         skill = self._skill(call)
         if skill is None:
             raise llm.TurnError("未找到该技能，请使用目录中的名称。")
         if skill.name in self.loaded:
-            return f"技能 {skill.name} 已在本轮加载，请使用前面的正文。"
+            return f"技能 {skill.name} 已在本轮加载，请使用前面的正文。", ""
         try:
-            self.skill_outputs[call.id] = await plugins.read_skill_body(skill)
+            body = await plugins.read_skill_body(skill)
         except Exception as exc:
             raise llm.TurnError(f"技能 {skill.name} 正文读取失败") from exc
         self.loaded.add(skill.name)
-        return f"已加载技能 {skill.name}（{skill.version}）"
+        return f"已加载技能 {skill.name}（{skill.version}）", body
 
     async def recover(self, skill_name: str | None):
         """重建本轮技能和未配对的请求；已提交结果的工具不会重新分发。"""
@@ -133,8 +137,8 @@ class InvocationManager:
                 original = calls_by_id.get(p["call_id"], {})
                 if p["name"] == LOAD_SKILL or event.type == "skill_end":
                     name = original.get("arguments", {}).get("name", p["name"])
-                    if name in self.skills and name not in self.loaded:
-                        await self._load_skill(llm.ToolCall(p["call_id"], LOAD_SKILL, {"name": name}))
+                    if name in self.skills and (event.skill_body is not None or event.seq in self.context.builder.bodies):
+                        self.loaded.add(name)
         pending_calls = []
         tool_steps = len(tool_batches)
         if planned:
@@ -157,6 +161,12 @@ class InvocationManager:
 
     async def _execute_tool(self, call: llm.ToolCall) -> Event:
         """执行普通工具，并在退出前保存真实执行结果。"""
+        if call.name in memory.TOOLS:
+            result = await self.context.memory.invoke(self.context, call.name, call.arguments)
+            event = await self.context.log.append("tool_result", call_id=call.id, name=call.name, **result)
+            if event.memory_update and None in event.memory_update.values():
+                await self.context.on_delete(event)
+            return event
         # 外层已经占用默认线程名额，避免进入工作线程时重复申请。
         output = await tools.execute(
             call.name, call.arguments, allowed=self.allowed, limiter=anyio.CapacityLimiter(1),
@@ -177,7 +187,7 @@ class InvocationManager:
             if runtime and steerable and runtime.next_step:
                 yield False
                 return
-            if call.name == LOAD_SKILL or call.name in CONTROLS:
+            if call.name == LOAD_SKILL or call.name in CONTROLS or call.name in memory.TOOLS:
                 yield True
                 return
             with ExitStack() as held:
@@ -209,8 +219,8 @@ class InvocationManager:
                 raise llm.TurnError("用户显式调用目前仅支持技能。")
         elif not recorded:
             if consumed is None:
-                consumed = self.context.build(self.skill_outputs)[1].tokens
-            await self.context.check_tools(consumed, calls, self.skill_outputs)
+                consumed = self.context.build()[1].tokens
+            await self.context.check_tools(consumed, calls)
 
         # 在记录本批工具请求之前取快照，避免把未配对的调用带入分支。
         snapshot = log.events if manager and any(c.name == "spawn_agent" for c in calls) else None
@@ -256,9 +266,10 @@ class InvocationManager:
                 async with log.operation(kind, call.name, call_id=call.id, operation_id=op_id,
                                          resume=op_id in active) as outcome:
                     failed = False
+                    skill_body = None
                     if call.name == LOAD_SKILL:
                         try:
-                            output = await self._load_skill(call)
+                            output, skill_body = await self._load_skill(call)
                         except llm.TurnError as exc:
                             failed, output = True, str(exc)
                         if source == "user":
@@ -267,6 +278,7 @@ class InvocationManager:
                                 output = f"未知技能：{name}"
                             yield sse(await log.append(
                                 "skill_end", call_id=call.id, source=source, name=name, failed=failed,
+                                skill_body=skill_body,
                                 **({"message": output} if failed else {}),
                             ))
                             if failed:
@@ -289,6 +301,7 @@ class InvocationManager:
                         outcome["status"] = "failed"
                     yield sse(await log.append(
                         "tool_result", call_id=call.id, name=call.name, output=output, failed=failed,
+                        skill_body=skill_body,
                     ))
 
 
@@ -316,7 +329,7 @@ async def run_turn(
             f"父智能体最多收到前 {MAX_REPORT_CHARS} 个字符。"
         )
     context = ContextManager(log, spec.model, spec.reasoning_effort, system_prompt, schemas)
-    await context.load()
+    await context.load(skills)
     invocations = InvocationManager(context, skills, manager)
     pending_calls: list[llm.ToolCall] = []
     source: InvocationSource = "user"
@@ -381,7 +394,7 @@ async def run_turn(
                     call = llm.ToolCall("call_" + uuid4().hex, LOAD_SKILL, {"name": skill})
                     async for frame in invocations.execute([call], "user"):
                         yield frame
-            messages, count = await context.prepare_request(invocations.skill_outputs)
+            messages, count = await context.prepare_request()
             await log.boundary()
             if not inbox or not inbox.next_step:
                 break

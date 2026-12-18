@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS child_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_child_turns ON child_turns(parent_id, child_id, turn_id);
 
+CREATE TABLE IF NOT EXISTS memory_snapshots (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    end_seq INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id, end_seq)
+);
+
 CREATE TABLE IF NOT EXISTS context_summaries (
     id INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -89,6 +97,9 @@ CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, seq);
 async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript(_SCHEMA)
+        columns = await db.execute_fetchall("PRAGMA table_info(context_summaries)")
+        if not any(column[1] == "instructions" for column in columns):
+            await db.execute("ALTER TABLE context_summaries ADD COLUMN instructions TEXT NOT NULL DEFAULT '[]'")
         await db.execute(
             "INSERT OR IGNORE INTO projects (id, path) VALUES (1, ?)",
             (str(DEFAULT_PROJECT),),
@@ -99,6 +110,10 @@ async def init_db() -> None:
 def _stored_payload(ev: Event) -> dict:
     """仅在本地存储时附加模型上下文及其来源。"""
     payload = ev.payload.copy()
+    if ev.skill_body is not None:
+        payload["_skill_body"] = ev.skill_body
+    if ev.memory_update is not None:
+        payload["_memory_update"] = ev.memory_update
     if ev.reasoning_content is not None:
         payload.update(_reasoning_content=ev.reasoning_content, _context_scope=ev.context_scope)
     if ev.token_anchor:
@@ -110,7 +125,8 @@ def _restore_event(data: dict) -> Event:
     reasoning = data["payload"].pop("_reasoning_content", None)
     scope = data["payload"].pop("_context_scope", None)
     anchor = data["payload"].pop("_token_anchor", None)
-    return Event(**data, reasoning_content=reasoning, context_scope=scope, token_anchor=anchor)
+    private = {key: data["payload"].pop("_" + key, None) for key in ("skill_body", "memory_update")}
+    return Event(**data, **private, reasoning_content=reasoning, context_scope=scope, token_anchor=anchor)
 
 
 def _message_title(payload: dict) -> str:
@@ -171,6 +187,10 @@ async def replace_turn(sid: str, start: int, user: Event, content: str, run_id: 
                (agent_id='main' AND end_seq>=?) OR agent_id IN (
                    SELECT agent FROM events WHERE session_id=? AND seq>=? AND type='subagent_start'))""",
             (sid, start, sid, start))
+        await db.execute(
+            """DELETE FROM memory_snapshots WHERE session_id=? AND (end_seq>=? OR
+               (agent_id!='main' AND NOT EXISTS (SELECT 1 FROM context_summaries c
+                WHERE c.session_id=? AND c.agent_id=memory_snapshots.agent_id)))""", (sid, start, sid))
         await db.execute("DELETE FROM run_checkpoints WHERE session_id=?", (sid,))
         await db.execute("DELETE FROM events WHERE session_id=? AND seq>=?", (sid, start))
         now = time.time()
@@ -286,6 +306,7 @@ async def set_pinned(session_id: str, pinned: bool) -> bool:
 
 async def delete_session(session_id: str) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM memory_snapshots WHERE session_id = ?", (session_id,))
         await db.execute("DELETE FROM context_summaries WHERE session_id = ?", (session_id,))
         await db.execute("DELETE FROM child_turns WHERE parent_id = ?", (session_id,))
         await db.execute("DELETE FROM run_checkpoints WHERE session_id = ?", (session_id,))
@@ -301,11 +322,16 @@ async def latest_summary(key: tuple[str, str], status: str) -> dict | None:
             """SELECT * FROM context_summaries WHERE session_id=? AND agent_id=? AND status=?
                ORDER BY id DESC LIMIT 1""", (*key, status),
         )
-        return dict(rows[0]) if rows else None
+        if not rows:
+            return None
+        record = dict(rows[0])
+        record["instructions"] = json.loads(record["instructions"])
+        return record
 
 
 async def invalidate_summaries(key: tuple[str, str]) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM memory_snapshots WHERE session_id=? AND agent_id=? AND end_seq>0", key)
         await db.execute("UPDATE context_summaries SET status='discarded' WHERE session_id=? AND agent_id=?", key)
         await db.commit()
 
@@ -316,11 +342,12 @@ async def save_summary(key: tuple[str, str], record: dict) -> int:
         cursor = await db.execute(
             """INSERT INTO context_summaries
                (session_id, agent_id, parent_summary_id, start_seq, end_seq, history_version,
-                summary, model, input_tokens, output_tokens, status, created_at)
+                summary, instructions, model, input_tokens, output_tokens, status, created_at)
                SELECT id, :agent, :parent_summary_id, :start_seq, :end_seq, :history_version,
-                      :summary, :model, :input_tokens, :output_tokens, 'ready', :created
+                      :summary, :instructions, :model, :input_tokens, :output_tokens, 'ready', :created
                FROM sessions WHERE id=:session""",
-            dict(record, session=key[0], agent=key[1], created=time.time()),
+            dict(record, session=key[0], agent=key[1], created=time.time(),
+                 instructions=json.dumps(record.get("instructions", []), ensure_ascii=False)),
         )
         if not cursor.rowcount:
             raise LookupError("摘要所属会话已删除")
@@ -328,7 +355,35 @@ async def save_summary(key: tuple[str, str], record: dict) -> int:
         return cursor.lastrowid
 
 
-async def finish_summary(key: tuple[str, str], record_id: int, *, apply: bool) -> bool:
+async def memory_snapshot(key: tuple[str, str], end: int, initial: dict | None = None) -> dict | None:
+    """首次进入会话或迁移旧摘要时生成基线，重启只读取持久化副本。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        if initial is not None:
+            await db.execute(
+                """INSERT OR IGNORE INTO memory_snapshots SELECT id, ?, ?, ? FROM sessions WHERE id=?""",
+                (key[1], end, json.dumps(initial, ensure_ascii=False), key[0]))
+            await db.commit()
+        rows = await db.execute_fetchall(
+            "SELECT data FROM memory_snapshots WHERE session_id=? AND agent_id=? AND end_seq=?", (*key, end))
+        return json.loads(rows[0][0]) if rows else initial
+
+
+async def bind_memory_update(sid: str, user: Event, changes: dict) -> None:
+    """把外部增量绑定到首次可见的用户事件，不增加公开事件或改变轮次序号。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """UPDATE events SET payload=json_set(payload,'$._memory_update',json(?))
+               WHERE session_id=? AND seq=? AND ts=? AND type='user_message'
+               AND json_type(payload,'$._memory_update') IS NULL""",
+            (json.dumps(changes, ensure_ascii=False), sid, user.seq, user.ts))
+        if not cursor.rowcount:
+            raise ValueError("记忆同步时会话已发生变化")
+        await db.commit()
+    user.memory_update = changes
+
+
+async def finish_summary(key: tuple[str, str], record_id: int, *, apply: bool,
+                         snapshot: dict | None = None) -> bool:
     """比较父检查点后再切换，旧候选不能覆盖已生效的新版本。"""
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
@@ -340,6 +395,11 @@ async def finish_summary(key: tuple[str, str], record_id: int, *, apply: bool) -
             ("applied" if apply else "discarded", time.time() if apply else None,
              *key, record_id, apply, *key),
         )
+        if cursor.rowcount and apply and snapshot is not None:
+            await db.execute(
+                """INSERT OR REPLACE INTO memory_snapshots
+                   SELECT session_id, agent_id, end_seq, ? FROM context_summaries WHERE id=?""",
+                (json.dumps(snapshot, ensure_ascii=False), record_id))
         await db.commit()
         return bool(cursor.rowcount)
 

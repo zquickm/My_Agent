@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useChatStore } from '../stores/chat'
-import type { SessionInfo } from '../api/chat'
+import type { ProjectInfo, SessionInfo } from '../api/chat'
 import AppIcon from './AppIcon.vue'
+import ProjectMemory from './ProjectMemory.vue'
 
 const store = useChatStore()
+const memory = ref<ProjectInfo>()
 
 function confirmDelete(session: SessionInfo) {
   const name = session.title || '新对话'
@@ -31,16 +34,22 @@ function confirmDelete(session: SessionInfo) {
 
     <div class="rows">
       <section v-for="project in store.projects" :key="project.id">
-        <button
-          type="button"
-          class="project"
-          :title="project.path"
-          :aria-expanded="store.expandedProjects.has(project.id)"
-          @click="store.toggleProject(project.id)"
-        >
-          <span class="chevron" aria-hidden="true">{{ store.expandedProjects.has(project.id) ? '▾' : '▸' }}</span>
-          <span class="r-title">{{ project.name }}</span>
-        </button>
+        <div class="project-line">
+          <button
+            type="button"
+            class="project"
+            :title="project.path"
+            :aria-expanded="store.expandedProjects.has(project.id)"
+            @click="store.toggleProject(project.id)"
+          >
+            <span class="chevron" aria-hidden="true">{{ store.expandedProjects.has(project.id) ? '▾' : '▸' }}</span>
+            <span class="r-title">{{ project.name }}</span>
+          </button>
+          <button class="icon-button" type="button" :aria-label="project.name + ' 项目记忆'"
+            title="项目记忆" @click="memory = project">
+            <AppIcon name="book" />
+          </button>
+        </div>
         <template v-if="store.expandedProjects.has(project.id)">
           <button
             type="button"
@@ -100,6 +109,7 @@ function confirmDelete(session: SessionInfo) {
       </section>
     </div>
   </aside>
+  <ProjectMemory v-if="memory" :project="memory" @close="memory = undefined" />
 </template>
 
 <style scoped>
@@ -114,6 +124,8 @@ function confirmDelete(session: SessionInfo) {
 .rows { flex: 1; min-height: 0; overflow-y: auto; }
 .project, .new-chat, .session-title { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 8px; border: 0; background: transparent; border-radius: 8px; font: inherit; font-size: 13px; color: #3f4550; text-align: left; cursor: pointer; }
 .project { font-weight: 600; }
+.project-line { display: flex; align-items: center; }
+.project-line .icon-button { flex: none; color: #68778d; }
 .chevron { width: 12px; flex: none; color: #6b7280; }
 .new-chat { padding-left: 22px; color: #235bd7; }
 .project:hover, .new-chat:hover, .row:hover { background: #f0f2f5; }
