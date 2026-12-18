@@ -1,7 +1,7 @@
 """保存项目、会话、聊天事件和扩展清单。"""
 import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import aiosqlite
@@ -54,6 +54,13 @@ CREATE TABLE IF NOT EXISTS child_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_child_turns ON child_turns(parent_id, child_id, turn_id);
 
+CREATE TABLE IF NOT EXISTS memory_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    global_memory INTEGER NOT NULL DEFAULT 0 CHECK (global_memory IN (0, 1)),
+    cross_project_search INTEGER NOT NULL DEFAULT 0 CHECK (cross_project_search IN (0, 1))
+);
+INSERT OR IGNORE INTO memory_settings (id) VALUES (1);
+
 CREATE TABLE IF NOT EXISTS memory_snapshots (
     session_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
@@ -105,6 +112,42 @@ async def init_db() -> None:
             (str(DEFAULT_PROJECT),),
         )
         await db.commit()
+
+
+@dataclass(frozen=True)
+class MemorySettings:
+    global_memory: bool
+    cross_project_search: bool
+
+
+async def _read_memory_settings(db: aiosqlite.Connection) -> MemorySettings:
+    rows = await db.execute_fetchall(
+        "SELECT global_memory, cross_project_search FROM memory_settings WHERE id = 1"
+    )
+    enabled, search = rows[0]
+    return MemorySettings(bool(enabled), bool(search))
+
+
+async def get_memory_settings() -> MemorySettings:
+    async with aiosqlite.connect(DB_PATH) as db:
+        return await _read_memory_settings(db)
+
+
+async def update_memory_settings(
+    *, global_memory: bool | None = None, cross_project_search: bool | None = None
+) -> MemorySettings:
+    """只更新提交的开关，避免并发修改不同开关时覆盖彼此的设置。"""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """UPDATE memory_settings
+               SET global_memory = COALESCE(?, global_memory),
+                   cross_project_search = COALESCE(?, cross_project_search)
+               WHERE id = 1""",
+            (global_memory, cross_project_search),
+        )
+        settings = await _read_memory_settings(db)
+        await db.commit()
+        return settings
 
 
 def _stored_payload(ev: Event) -> dict:

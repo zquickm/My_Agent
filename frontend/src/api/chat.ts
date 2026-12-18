@@ -21,6 +21,42 @@ export interface ProjectInfo {
   path: string
 }
 
+export interface MemorySettings {
+  global_memory: boolean
+  cross_project_search: boolean
+}
+
+export interface UserProfile {
+  content: string
+  revision: string | null
+}
+
+const profilePath = '/api/settings/memory/profile'
+
+export async function getUserProfile(): Promise<UserProfile> {
+  return (await request(profilePath, { cache: 'no-store' })).json()
+}
+
+export async function saveUserProfile(profile: UserProfile): Promise<UserProfile> {
+  return (await request(profilePath, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(profile),
+  })).json()
+}
+
+export async function getMemorySettings(): Promise<MemorySettings> {
+  return (await request('/api/settings/memory')).json()
+}
+
+export async function updateMemorySettings(changes: Partial<MemorySettings>): Promise<MemorySettings> {
+  return (await request('/api/settings/memory', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  })).json()
+}
+
 export interface MemoryEntry {
   name: string
   type: 'user' | 'feedback' | 'project' | 'reference'

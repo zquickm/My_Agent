@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import AppIcon from './AppIcon.vue'
+import SettingsDialog from './SettingsDialog.vue'
 
+const settingsOpen = ref(false)
 defineProps<{ active: string }>()
 const emit = defineEmits<{ (e: 'navigate', key: string): void }>()
 
@@ -30,6 +33,10 @@ const items = [
       </button>
     </nav>
     <div class="spacer"></div>
+    <button class="nav-item" aria-haspopup="dialog" @click="settingsOpen = true">
+      <AppIcon name="settings" /><span>设置</span>
+    </button>
+    <SettingsDialog v-if="settingsOpen" @close="settingsOpen = false" />
     <button class="nav-item" :class="{ active: active === 'account' }" @click="emit('navigate', 'account')">
       <AppIcon name="user" /><span>账号</span>
     </button>

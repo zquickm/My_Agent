@@ -19,7 +19,7 @@ with patch.dict(os.environ, LLM_API_KEY="offline-test"):
     from app import llm, loop, models, plugins, store
     from app.agent_manager import AgentManager
     from app.main import app
-    from app.memory import project
+    from app.memory import profile, project
     from app.session import SessionLog, to_llm_messages
 
 
@@ -93,6 +93,7 @@ class Fixture:
         )
         for module, key, value in (
             (project, "BASE", base / "projects"),
+            (profile, "DIRECTORY", base / "memory"),
             (store, "DEFAULT_PROJECT", base),
             (store, "DB_PATH", base / "offline.db"),
             (plugins, "AGENT_DIR", roles),

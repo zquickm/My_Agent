@@ -9,9 +9,10 @@ from app.agent_manager import MAX_REPORT_CHARS
 from app.compaction import Snapshot, SummaryJob, compactions, history_version, retry_delay
 from app.events import Event
 from app.session import SessionLog
-from app.message_builder import ContextView, MessageBuilder, project_index, turn_start
+from app.message_builder import ContextView, MessageBuilder, profile_at, project_index, turn_start
 from app.memory import skills
-from app.memory.manager import Memory
+from app.memory.manager import DISABLED, Memory
+from app.memory.profile import PROFILE_KEY, Profile
 from app.token_counter import Measurement, TokenCounter, Usage, encode
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ def compression_end(view: ContextView, keep: int, schemas: list[dict], model: st
 
 class ContextManager:
     def __init__(self, log: SessionLog, model: str | None, effort: str | None,
-                 system: str, schemas: list[dict]):
+                 system: str, schemas: list[dict], settings: store.MemorySettings = DISABLED):
         self.log = log
         self.model, self.effort = models.resolve_model(model, effort)
         self.system = system
@@ -76,7 +77,7 @@ class ContextManager:
                            if turn_start(events[i])), 0)
         self.history = events[:self.start]
         self.cutoff: int | None = None
-        self.memory = Memory()
+        self.memory = Memory(settings)
         self.snapshot: dict = {}
         self.builder = MessageBuilder({}, child=log.child)
         self.view: ContextView
@@ -140,20 +141,32 @@ class ContextManager:
         saved = await store.memory_snapshot(self.log.scope, end)
         if saved is None:
             initial = await self.new_snapshot(self.memory.index(), self.previous)
+            if self.memory.profile is not None:
+                initial["profile"] = self.memory.profile.snapshot()
             saved = await store.memory_snapshot(self.log.scope, end, initial)
         self.snapshot = saved
 
     async def sync_index(self, events: list[Event]):
         """每轮首次请求前同步一次。恢复中途执行的轮次时保留原来已经发送的消息。"""
-        if not self.memory.available or self.log.child or self.log.resuming:
+        if self.log.child:
+            return
+        end = self.previous["end_seq"] if self.previous else 0
+        profile = self.memory.profile
+        previous = profile_at(self.snapshot, events, end) if profile is not None else None
+        if self.log.resuming:
+            # 重启后仍依据模型当时看到的版本写入，不能借用磁盘新版本覆盖并发修改。
+            self.memory.profile = Profile(**previous) if previous is not None else None
             return
         user = next((e for e in events[self.start:] if e.type == "user_message"), None)
         if not user or user.memory_update is not None:
             return
-        end = self.previous["end_seq"] if self.previous else 0
-        old = project_index(self.snapshot["index"], events, end)
-        new = self.memory.index()
-        changes = {k: new.get(k) for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+        changes = {}
+        if self.memory.available:
+            old = project_index(self.snapshot["index"], events, end)
+            new = self.memory.index()
+            changes = {k: new.get(k) for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+        if profile is not None and profile.snapshot() != previous:
+            changes[PROFILE_KEY] = profile.snapshot()
         if changes:
             await store.bind_memory_update(self.log.session_id, user, changes)
 
@@ -227,6 +240,9 @@ class ContextManager:
             if valid:
                 index = project_index(self.snapshot["index"], self.history, self.view.base.end_seq, record["end_seq"])
                 baseline = await self.new_snapshot(index, record)
+                if not self.log.child:
+                    baseline["profile"] = profile_at(self.snapshot, self.history, self.view.base.end_seq,
+                                                     record["end_seq"])
             if not self.log.temporary:
                 saved = await store.finish_summary(self.log.scope, record["id"], apply=valid,
                                                    snapshot=None if self.log.child else baseline)

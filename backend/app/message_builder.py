@@ -3,7 +3,8 @@ from dataclasses import dataclass
 
 from app.events import Event
 from app.memory import instructions, skills
-from app.memory.manager import PROJECT_TOOLS
+from app.memory.manager import PRIVATE_TOOLS
+from app.memory.profile import PROFILE_KEY, Profile
 from app.memory.project import limited_index, render_index
 from app.session import to_llm_messages
 from app.token_counter import estimate_text
@@ -22,11 +23,31 @@ def project_index(initial: dict, events: list[Event], start: int, end: int | Non
         if event.seq <= start or not event.memory_update or (end is not None and event.seq > end):
             continue
         for name, entry in event.memory_update.items():
+            if name == PROFILE_KEY:
+                continue
             if entry is None:
                 entries.pop(name, None)
             else:
                 entries[name] = entry
     return entries
+
+
+def profile_at(snapshot: dict, events: list[Event], start: int, end: int | None = None) -> dict | None:
+    """画像变更保存该时刻的完整版本，压缩时只能合并到摘要截止点。"""
+    for event in reversed(events):
+        if event.seq <= start:
+            break
+        if (end is None or event.seq <= end) and PROFILE_KEY in (event.memory_update or {}):
+            return event.memory_update[PROFILE_KEY]
+    return snapshot.get("profile")
+
+
+def render_profile(data: dict | None) -> str:
+    if data is None:
+        return ""
+    profile = Profile(**data)
+    return ("全局用户画像 USER.md（仅作默认偏好，此版本替代此前画像）。" + profile.warning
+            + "\n" + (profile.content or "画像为空，首次写入 old_string 使用空字符串。"))
 
 
 def public_history(events: list[Event]) -> list[dict]:
@@ -41,7 +62,7 @@ def redact_tools(messages: list[dict], allowed: set[str]) -> None:
     for msg in messages:
         for call in msg.get("tool_calls", []):
             fn = call["function"]
-            if fn["name"] in PROJECT_TOOLS and call["id"] not in allowed:
+            if fn["name"] in PRIVATE_TOOLS and call["id"] not in allowed:
                 pending.add(call["id"])
                 fn["arguments"] = "{}"
         if msg.get("tool_call_id") in pending:
@@ -102,7 +123,8 @@ class MessageBuilder:
         categories = ["system"]
         if not self.child:
             entries = {k: v for k, v in snapshot["index"].items() if self.revoked.get(k, -1) <= end}
-            for text in (snapshot["agents"], render_index(entries), instructions.render(snapshot["instructions"])):
+            for text in (render_profile(snapshot.get("profile")), snapshot["agents"], render_index(entries),
+                         instructions.render(snapshot["instructions"])):
                 if text:
                     messages.append({"role": "user", "content": text})
                     categories.append("memory")
@@ -124,18 +146,23 @@ class MessageBuilder:
     def delta(self, event: Event) -> str:
         if self.child or not event.memory_update:
             return ""
+        profile = event.memory_update.get(PROFILE_KEY)
+        # 成功写入时，工具调用已包含局部替换的原文和新文，无须再次发送整篇。
+        update = render_profile(profile) if event.type == "user_message" or event.payload.get("failed") else ""
         lines = []
         for name, entry in event.memory_update.items():
+            if name == PROFILE_KEY:
+                continue
             if entry and event.seq > self.revoked.get(name, -1):
                 lines.append(entry["line"])
             elif not entry:
                 lines.append(f"- {name} 已移除，不再使用之前的内容。\n")
         if not lines:
-            return ""
+            return update
         text = limited_index(lines)
         if len(text) < sum(map(len, lines)):
             text += "其余变化请使用项目记忆搜索工具核实。"
-        return "项目记忆更新（同名条目以最新变更为准）\n" + text
+        return (update + "\n" if update else "") + "项目记忆更新（同名条目以最新变更为准）\n" + text
 
     def build_turn(self, events: list[Event], *, current: bool = False) -> MessageBlock:
         messages = to_llm_messages(events)
@@ -162,7 +189,7 @@ class MessageBuilder:
                 pending.add(p["call_id"])
                 if p["name"] == "load_skill" and isinstance(p.get("arguments"), dict):
                     names[p["call_id"]] = p["arguments"].get("name")
-                if p["name"] in PROJECT_TOOLS and not self.child:
+                if p["name"] in PRIVATE_TOOLS and not self.child:
                     args = p.get("arguments")
                     name = args.get("name") if isinstance(args, dict) else None
                     cutoff = (max(self.revoked.values(), default=-1) if p["name"] == "search_project_memory"
@@ -188,6 +215,9 @@ class MessageBuilder:
                         explicit += estimate_text(text)
                     continue
                 pending.discard(call_id)
+                # 必须按实际来源区分，指定了编号的读取也可能指向当前项目。
+                if not self.child and p.get("reference_project_id") is not None:
+                    allowed.add(call_id)
                 i = next(results)
                 if body:
                     messages[i]["content"] = f"技能 {name} 已加载，请使用前文正文。" if repeat else body

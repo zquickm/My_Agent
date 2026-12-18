@@ -1,6 +1,7 @@
 """使用临时项目验证记忆隔离、时序、压缩、工具调用和工作台接口。"""
 import asyncio
 import json
+import sqlite3
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +19,61 @@ from app.session import SessionLog
 
 NOTE = dict(type="project", title="压缩策略", description="保留近期任务", content="异步预生成，避免阻塞")
 TOOL = "update_session_memory"
+
+
+class SettingsTests(Fixture, unittest.IsolatedAsyncioTestCase):
+    async def test_upgrade_and_concurrent_changes(self):
+        self.configure()
+        # 用临时数据库模拟已有项目、尚未创建设置表的旧版本。
+        with sqlite3.connect(store.DB_PATH) as db:
+            db.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE)")
+            db.execute("INSERT INTO projects VALUES (2, ?)", (str(store.DEFAULT_PROJECT / "旧项目"),))
+        db.close()
+        await store.init_db()
+        self.assertEqual(await store.get_memory_settings(), store.MemorySettings(False, False))
+        await asyncio.gather(
+            store.update_memory_settings(global_memory=True),
+            store.update_memory_settings(cross_project_search=True),
+        )
+        await store.init_db()
+        self.assertEqual(await store.get_memory_settings(), store.MemorySettings(True, True))
+        self.assertEqual([p["id"] for p in await store.list_projects()], [1, 2])
+
+
+class SettingsApiTests(Fixture, unittest.TestCase):
+    def test_independent_switches_and_restart(self):
+        self.configure()
+        path = "/api/settings/memory"
+        with TestClient(app) as client:
+            expected = {"global_memory": False, "cross_project_search": False}
+            self.assertEqual(client.get(path).json(), expected)
+            for changes in [
+                {"global_memory": True},
+                {"cross_project_search": True},
+                {"global_memory": False},
+                {"global_memory": True, "cross_project_search": False},
+            ]:
+                expected.update(changes)
+                response = client.patch(path, json=changes)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), expected)
+                self.assertEqual(client.get(path).json(), expected)
+        with TestClient(app) as client:
+            self.assertEqual(client.get(path).json(), expected)
+
+    def test_invalid_settings_leave_both_switches_unchanged(self):
+        self.configure()
+        path = "/api/settings/memory"
+        with TestClient(app) as client:
+            before = client.get(path).json()
+            for changes in [
+                {}, {"global_memory": 1}, {"cross_project_search": "false"},
+                {"global_memory": True, "cross_project_search": None},
+                {"global_memory": True, "project_id": 1},
+            ]:
+                with self.subTest(changes=changes):
+                    self.assertEqual(client.patch(path, json=changes).status_code, 422)
+                    self.assertEqual(client.get(path).json(), before)
 
 
 class ProjectTests(Fixture, unittest.IsolatedAsyncioTestCase):

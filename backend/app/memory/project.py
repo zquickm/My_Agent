@@ -1,20 +1,15 @@
 """项目记忆使用独立的 Markdown 主题文件，索引由主题元数据生成。"""
-import asyncio
 import logging
 import os
-import stat
-import tempfile
 from datetime import datetime, timezone
-from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
-from weakref import WeakValueDictionary
 
-import anyio
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.memory.files import Conflict, atomic_write, checked, run_locked
 from app.workspace import visible
 
 BASE = Path.home() / ".my_agent" / "projects"
@@ -24,12 +19,7 @@ Title = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[^\r\n]+$")
 Description = Annotated[str, Field(min_length=1, max_length=240, pattern=r"^[^\r\n]+$")]
 Content = Annotated[str, Field(min_length=1, max_length=3000)]
 Kind = Literal["user", "feedback", "project", "reference"]
-_locks = WeakValueDictionary()
 logger = logging.getLogger(__name__)
-
-
-class Conflict(ValueError):
-    pass
 
 
 class Fields(BaseModel):
@@ -61,30 +51,6 @@ class Note(Fields):
         return "---\n" + yaml.safe_dump(header, allow_unicode=True, sort_keys=False) + "---\n\n" + self.content + "\n"
 
 
-def atomic_write(path: Path, text: str):
-    """写完再替换，出错时保留原文件并回收临时文件。"""
-    file = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    tmp = Path(file.name)
-    try:
-        with file:
-            file.write(text.encode("utf-8"))
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def checked(path: Path):
-    """同时拒绝符号链接、Windows 联接点和硬链接。"""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise ValueError("记忆目录或文件不能使用链接")
-    if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-        raise ValueError("记忆文件不可用")
-
-
 def limited_index(lines: list[str]) -> str:
     size = 0
     for i, line in enumerate(lines[:200]):
@@ -108,12 +74,7 @@ class ProjectMemory:
 
     async def run(self, fn, *args, **kwargs):
         """同一进程的界面和所有会话共享项目锁，阻塞文件操作放在线程执行。"""
-        key = (asyncio.get_running_loop(), self.directory)
-        lock = _locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            # 记忆读取发生在推理之前，不能等待可能被长工具占满的默认线程池名额。
-            return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs),
-                                                  limiter=anyio.CapacityLimiter(1))
+        return await run_locked(self.directory, fn, *args, **kwargs)
 
     def _check_dir(self):
         for folder in (BASE.parent, BASE, self.directory.parent, self.directory):
